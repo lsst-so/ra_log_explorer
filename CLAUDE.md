@@ -59,6 +59,8 @@ ra_log_explorer/
     buildInfo.py                 version + git hash of the running build
     live.py                      live-mode poller: keeps the current night
                                  fetched so views are served from disk
+    janitor.py                   cache janitor: a timer thread that evicts
+                                 between fetches, so the PVC can't fill
     jobs.py                      FetchJob + JobManager: a thread per fetch,
                                  the SSE event log, the shared stateLock
     server.py                    stdlib HTTP server + JSON API

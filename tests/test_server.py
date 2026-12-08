@@ -2303,7 +2303,7 @@ def test_fetch_completion_evicts_loaded_states_for_LRU_removed_windows(
     newDir = tmpCacheRoot / "summit-cluster" / "ra" / "new-window"
     (newDir / "pods").mkdir(parents=True)
     (newDir / "_meta.json").write_text("{}")
-    monkeypatch.setattr(server, "evictToFit", lambda maxBytes, exempt=(): ([oldDir], 0))
+    monkeypatch.setattr(server, "evictToFit", lambda maxBytes, exempt=(), minFreeBytes=0: ([oldDir], 0))
     job = FetchJob(
         jobId="j1",
         spec=config.FetchSpec(
@@ -2324,6 +2324,98 @@ def test_fetch_completion_evicts_loaded_states_for_LRU_removed_windows(
     # The evicted window's state is gone; the fresh fetch's state is in.
     assert ctx.getExposureState(2026052000001) is None
     assert ctx.getExposureState(2026052000002) is not None
+
+
+def _plantEvictable(root: Path, name: str) -> Path:
+    d = root / "yagan" / "rapid-analysis" / name
+    (d / "pods").mkdir(parents=True)
+    (d / "pods" / "p.jsonl").write_bytes(b"x" * 1000)
+    (d / "_meta.json").write_text("{}")
+    return d
+
+
+def test_sweepCache_spares_what_jobs_and_the_live_poller_are_using(
+    siteCatalog: FakeSiteCatalog, tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The janitor sweeps at any moment, not just as a job finishes with
+    its own window. Whatever a running job is parsing, whatever a queued
+    rebuild will read, and the nights the poller keeps (evicted, they'd
+    just be pulled from Loki again) all have to survive it. A finished
+    job's window is fair game, and so is a loaded view's: the view goes
+    with it."""
+    ctx = _ctxWithSites(siteCatalog)
+    parsing = _plantEvictable(tmpCacheRoot, "parsing")
+    rebuilding = _plantEvictable(tmpCacheRoot, "rebuilding")
+    finished = _plantEvictable(tmpCacheRoot, "finished")
+    lastNight = _plantEvictable(tmpCacheRoot, "last-night")
+    loaded = _plantEvictable(tmpCacheRoot, "loaded")
+    spec = config.FetchSpec(
+        lokiAddr="x",
+        username="u",
+        cluster="yagan",
+        namespace="rapid-analysis",
+        fromIso="2026-05-20T08:45:00Z",
+        toIso="2026-05-20T08:50:00Z",
+    )
+    tZero = dt.datetime(2026, 5, 20, 8, 46, tzinfo=dt.timezone.utc)
+    running = ctx.jobs.createJob(spec, 2026052000001, tZero)
+    running.status = "parsing"
+    running.cacheDir = parsing
+    queued = ctx.jobs.createJob(spec, 2026052000002, tZero)
+    queued.rebuildFrom = rebuilding
+    done = ctx.jobs.createJob(spec, 2026052000003, tZero)
+    done.status = "done"
+    done.cacheDir = finished
+    ctx.live = type("Live", (), {"pinnedDirs": lambda self: [lastNight]})()
+    ctx.putExposureState(
+        ServerState(cacheDir=loaded, cacheBytes=0, meta={}, summaries=[], expId=2026052000009, tZero=tZero)
+    )
+    monkeypatch.setattr(server, "MAX_CACHE_BYTES", 0)
+    server.sweepCache(ctx)
+    assert parsing.exists() and rebuilding.exists() and lastNight.exists()
+    assert not finished.exists() and not loaded.exists()
+    assert ctx.getExposureState(2026052000009) is None
+
+
+def test_serve_starts_the_cache_janitor(
+    siteCatalog: FakeSiteCatalog, tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the janitor nothing evicts between fetches, and a live-mode
+    deployment nobody is using fills its volume a night at a time."""
+    ctx = _ctxWithSites(siteCatalog)
+    started: list[Any] = []
+    swept: list[server.ServerContext] = []
+
+    class RecordingJanitor:
+        def __init__(self, sweep: Any) -> None:
+            self.sweep = sweep
+
+        def start(self) -> None:
+            started.append(self)
+
+    class StopsAtOnce:
+        def __init__(self, address: Any, handler: Any) -> None:
+            pass
+
+        def serve_forever(self) -> None:
+            raise KeyboardInterrupt
+
+        def server_close(self) -> None:
+            pass
+
+    monkeypatch.setattr(server, "CacheJanitor", RecordingJanitor)
+    monkeypatch.setattr(server, "ThreadingHTTPServer", StopsAtOnce)
+    monkeypatch.setattr(server, "checkLokiAccess", lambda *a: None)
+
+    def recordingSweep(c: server.ServerContext, exempt: Iterable[Path] = ()) -> int:
+        swept.append(c)
+        return 0
+
+    monkeypatch.setattr(server, "sweepCache", recordingSweep)
+    server.serve("127.0.0.1", 0, ctx)
+    assert len(started) == 1
+    started[0].sweep()
+    assert swept == [ctx]
 
 
 # ----- superseded "night so far" windows ------------------------------------
@@ -2522,7 +2614,9 @@ def test_the_superseded_window_is_reclaimed_before_eviction_looks(
     current = _plantNightSlice(tmpCacheRoot, NIGHT_START, "2026-07-11T22:00:00.000000Z")
     sawStale: list[bool] = []
 
-    def recordingEvict(maxBytes: int, exempt: Iterable[Path] = ()) -> tuple[list[Path], int]:
+    def recordingEvict(
+        maxBytes: int, exempt: Iterable[Path] = (), minFreeBytes: int = 0
+    ) -> tuple[list[Path], int]:
         sawStale.append(stale.exists())
         return [], 0
 

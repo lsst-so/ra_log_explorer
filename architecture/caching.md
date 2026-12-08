@@ -457,14 +457,29 @@ reused instead, so the flagged directory is never revisited.
   file is malformed and the dir simply isn't a range cache (see *No
   backwards compatibility* below).
 
-## LRU eviction (size cap)
+## LRU eviction (size cap and free-space floor)
 
-`fetch.evictToFit(maxBytes, exempt=…)` removes the least-recently-
-viewed caches until the on-disk total is at or below `maxBytes`,
-exempting whichever caches the caller passes in (the just-fetched
-one, typically) and every window that contains one: a night-mode cache
-is nested in its night's window dir, so evicting the window would take
-the exempt cache with it.
+`fetch.evictToFit(maxBytes, exempt=…, minFreeBytes=…)` removes the
+least-recently-viewed caches until the on-disk total is at or below
+`maxBytes` **and** the filesystem holding the cache has at least
+`minFreeBytes` free. It never removes a cache in `exempt`, nor any
+window that contains one: a night-mode cache is nested in its night's
+window dir, so evicting the window would take the exempt cache with it.
+`server.sweepCache` is the one caller, and it exempts:
+
+- the cache a job just fetched;
+- every window a job that hasn't finished is using: fetched into
+  (`job.cacheDir`, set once the fetch returns, so a superset window
+  being parsed counts too) or queued to rebuild from
+  (`job.rebuildFrom`);
+- the nights the live poller keeps (`LiveNightManager.pinnedDirs`):
+  tonight, last night, and any older night whose re-pull is running or
+  queued. Last night is finalised, so it carries a `_meta.json` and is
+  an ordinary candidate, often the least recently viewed one. Evicted,
+  the poller would start pulling it from Loki again on its next tick,
+  and a sweep under the same pressure would evict it again.
+
+Details:
 
 - `maxBytes` is `config.MAX_CACHE_BYTES`, from
   `$RA_LOG_EXPLORER_MAX_CACHE_BYTES` (5 GiB if unset). Deployed, the
@@ -473,6 +488,15 @@ the exempt cache with it.
   has more room than the PVC actually gives it. It is not settable at
   runtime and there is no UI for it — see
   [architecture.md](architecture.md#configuration).
+- `minFreeBytes` is `config.MIN_FREE_BYTES` (4 GiB), a constant rather
+  than configuration. The cap is a share of the volume. It can't see
+  ext4's blocks reserved for root (5% by default; the app isn't root),
+  the filesystem's own metadata, or what fetches are writing right
+  now, and any of those can fill the volume while the cache is under
+  its cap. The floor is measured with `statvfs` (`fetch.diskUsage`,
+  the bytes an unprivileged writer can still use), so it sees all of
+  them. Locally the cache shares a disk with everything else, so the
+  floor also means a nearly full laptop disk gets the cache back.
 - Order: `(last-viewed ASC, nested before its window, dir name)`.
   Caches without a `_last_viewed.txt` sidecar are treated as oldest:
   they've never been opened, so they're the safest to drop. Removing a
@@ -485,13 +509,44 @@ the exempt cache with it.
   the admin table shows. A nested cache is ordered by its own stamp, so
   a cold one is evicted alone and its window stays. At equal recency
   the nested cache goes first, since removing it alone may be enough.
-- The eviction pass runs as part of the post-fetch callback
-  (`_onFetchComplete`), exempting the just-fetched cache. Brief
-  over-cap states during a fetch are acceptable. Loaded states over an
-  evicted window are unloaded with it, including a night cache nested
-  in it, and a job whose own window is evicted (or deleted from the
-  admin page) while it is still parsing fails instead of publishing a
-  view of a directory that is gone.
+- **When it runs.** At the end of every fetch, in the post-fetch
+  callback (`_onFetchComplete`), since a fetch is what can put
+  gigabytes on the disk at once. And on a timer, from the
+  `janitor.CacheJanitor` thread `server.serve` starts. That thread
+  checks free space every `config.CACHE_CHECK_S` (30 s), and sweeps
+  whenever free space is short of the floor and at least every
+  `config.CACHE_WALK_S` (300 s) to hold the cap. Its first check runs
+  at startup, so a volume a previous run left full is cleared before
+  anything else tries to write. Without the timer, a live-mode
+  deployment nobody is using would grow by a whole night each night
+  with no pass ever running, until the volume was full.
+- **The walk is what's rationed.** Checking free space is one `statvfs`
+  (~1.5 µs). Sizing the cache stats every file (about a second per
+  250k files on a laptop, and a month of summit exposure slices is
+  around a million). So a timed pass skips the walk entirely when the
+  whole filesystem holds no more than the cap, because the cache inside
+  it can't hold more either. A sweep that leaves free space short
+  means everything left is in use. The janitor then waits for the next
+  walk interval rather than walking every check, unless free space
+  recovers and runs short again first.
+- **One pass at a time.** A module-level lock serialises passes. Two
+  concurrent passes would each size the tree and evict against their
+  own total, removing up to twice the overage between them.
+- **A window being written is passed over.** A pass can land at any
+  moment, so before removing a window it takes the window's write lock
+  (`windowWriteLock`), and the lock of every cache nested in it,
+  without waiting. If any is held, the window is skipped for the next
+  candidate. A window can carry a `_meta.json` while something writes
+  into it again: a refetch over a dead fetch's window, or the poller's
+  re-pull over a night.
+- Loaded states over an evicted window are unloaded with it, including
+  a night cache nested in it, and a job whose own window is evicted
+  (or deleted from the admin page) while it is still parsing fails
+  instead of publishing a view of a directory that is gone.
+- Each pass that evicts logs what it took and the total left
+  (`Cache: evicted …`). A pass that still can't get under the cap or
+  above the floor logs a warning saying so, since everything left is in
+  use, being written, or pinned by the poller.
 - Empty per-cluster, per-namespace, and (for night mode) per-window
   parent directories are pruned as their child windows go away.
 - The tree is walked **once** per pass (`fetch.cacheSizes`, which sizes
@@ -501,17 +556,15 @@ the exempt cache with it.
   each exposure slice several hundred.
 - **Not everything on the volume is evictable.** The total is measured
   over the whole tree, but only directories carrying a `_meta.json` are
-  candidates — so the in-progress live night (which has none until
-  finalisation) and `exposure-times/` count against the cap without
-  ever being reclaimable. Eviction makes one pass and stops, so a cap
-  set below that floor doesn't spin; it just evicts every *other*
-  window and stays over. With live mode on, leave the cap comfortably
-  above **two** nights: tonight's, and last night's, which the poller
-  re-pulls whenever it is missing. A summit night is ~6-9 GiB (5.6 GiB
-  for 20261027's 22.7M lines, and 1.5x that is to be expected), so a
-  cap that can't hold both plus the day's slices would evict last night
-  and re-pull it in a loop. The deployed volume is sized for a couple
-  of weeks of nights.
+  candidates. So the in-progress live night (which has none until
+  finalisation), the nights the poller pins, and `exposure-times/` all
+  count against the cap without ever being reclaimable. Eviction makes
+  one pass and stops, so a cap set below what is pinned doesn't spin:
+  it evicts every *other* window, stays over, and logs the warning
+  above. With live mode on, leave the cap comfortably above **two**
+  nights plus the day's slices. A summit night is ~6-9 GiB (5.6 GiB for
+  20261027's 22.7M lines, and 1.5x that is to be expected). The deployed
+  summit volume is sized for a couple of weeks of nights.
 
 ## What's stable across reruns
 
@@ -540,8 +593,9 @@ the exempt cache with it.
 - When testing fetch behaviour itself (e.g. the partial-flag
   handling).
 
-- When disk pressure matters above the configured cap. (Below the
-  cap, LRU eviction handles it automatically.) Each exposure
+- When disk pressure matters more than the configured cap allows for.
+  (Otherwise LRU eviction keeps the cache under its cap, and the volume
+  above its free-space floor, on its own.) Each exposure
   window is roughly 40–50 MiB; a live-built all-pods night is ~9 GiB
   (measured: 35.7M lines / 576 pods for dayObs 20260711), of which
   ~8.7 GiB is the 378 SFM workers — so an AOS night cache, which

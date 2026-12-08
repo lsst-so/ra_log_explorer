@@ -260,6 +260,27 @@ class LiveNightManager:
         with self._lock:
             return self._snapshot
 
+    def pinnedDirs(self, now: dt.datetime | None = None) -> list[Path]:
+        """The night dirs this poller keeps on disk, which eviction must leave alone.
+
+        Tonight, and last night when the poller keeps it (see
+        :meth:`_ensurePreviousNight`), along with any older night whose
+        re-pull is running or queued for a retry. Evicting tonight would
+        cut it off mid-night. Evicting any of the others would only start
+        it being pulled from Loki again, which a sweep under pressure
+        would then evict again, and so on every poll. Safe to call from
+        any thread.
+        """
+        now = now or dt.datetime.now(dt.timezone.utc)
+        dayObs = self._fixedDayObs if self._fixedDayObs is not None else currentDayObs(now)
+        days = {dayObs, *list(self._backfillRetries)}
+        if self._backfillPrevious:
+            days.add(_previousDayObs(dayObs))
+        backfilling = self._backfillDayObs
+        if backfilling is not None:
+            days.add(backfilling)
+        return [self._nightDir(d) for d in sorted(days)]
+
     # ----- poll loop --------------------------------------------------------
 
     def _runLoop(self) -> None:

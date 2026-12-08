@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
 import shutil
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -1685,6 +1688,115 @@ def test_evictToFit_treats_unviewed_as_oldest(tmpCacheRoot: Path) -> None:
     removed, _ = fetch.evictToFit(maxBytes=3000)
     assert unviewed in removed
     assert viewed.exists()
+
+
+def _threeWindows(root: Path) -> tuple[Path, Path, Path]:
+    """Three 2000-byte exposure windows, oldest first."""
+    return tuple(  # type: ignore[return-value]
+        _plantWindowWithBody(
+            root,
+            "yagan",
+            "rapid-analysis",
+            f"2026-05-20T{hour:02d}:00:00Z",
+            f"2026-05-20T{hour:02d}:05:00Z",
+            bodyBytes=2000,
+            lastViewed=_EVICT_BASE - dt.timedelta(hours=10 - hour),
+        )
+        for hour in (8, 9, 10)
+    )
+
+
+def test_evictToFit_frees_the_volume_to_its_floor_even_under_the_cap(
+    tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cap is a share of the volume, sized before anything was written
+    to it. What the volume can still take is a different number — ext4
+    keeps blocks for root, its metadata takes more, and fetches in flight
+    are writing — and it is the one that decides whether the next write
+    fails. Short of the floor, the oldest go until it is met."""
+    a, b, c = _threeWindows(tmpCacheRoot)
+    monkeypatch.setattr(
+        fetch, "diskUsage", lambda _root: (0, 1000 + 2000 * sum(not w.exists() for w in (a, b, c)))
+    )
+    removed, _ = fetch.evictToFit(maxBytes=1 << 30, minFreeBytes=4000)
+    assert removed == [a, b]
+    assert c.exists()
+
+
+def test_evictToFit_ignores_free_space_without_a_floor(
+    tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _threeWindows(tmpCacheRoot)
+    monkeypatch.setattr(fetch, "diskUsage", lambda _root: (0, 0))
+    removed, _ = fetch.evictToFit(maxBytes=1 << 30)
+    assert removed == []
+
+
+@contextlib.contextmanager
+def _writtenByAnotherThread(window: Path) -> Iterator[None]:
+    """Hold ``window``'s write lock on another thread, as a fetch into it would."""
+    taken, done = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with fetch.windowWriteLock(window):
+            taken.set()
+            done.wait(10)
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    assert taken.wait(10)
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(10)
+
+
+def test_evictToFit_passes_over_a_window_being_written(tmpCacheRoot: Path) -> None:
+    """Eviction runs on its own thread, at any moment. A window can
+    hold a ``_meta.json`` while something writes into it again (a
+    refetch over a dead fetch's window, the poller's re-pull over a
+    night), and deleting it then pulls files out from under the writer.
+    The next oldest goes instead."""
+    a, b, c = _threeWindows(tmpCacheRoot)
+    with _writtenByAnotherThread(a):
+        removed, _ = fetch.evictToFit(maxBytes=5000)
+    assert removed == [b]
+    assert a.exists() and c.exists()
+
+
+def test_evictToFit_passes_over_a_window_whose_nested_cache_is_being_written(tmpCacheRoot: Path) -> None:
+    """A night's AOS half is written under its own lock, inside the
+    night's window: removing the window would take it mid-write."""
+    outer = _plantNightWindow(tmpCacheRoot, 3000, _EVICT_BASE - dt.timedelta(days=3))
+    inner = _plantNestedNightCache(outer, 100, _EVICT_BASE - dt.timedelta(days=3))
+    other = _plantWindowWithBody(
+        tmpCacheRoot,
+        "yagan",
+        "rapid-analysis",
+        "2026-05-20T08:00:00Z",
+        "2026-05-20T08:05:00Z",
+        2000,
+        lastViewed=_EVICT_BASE,
+    )
+    with _writtenByAnotherThread(inner):
+        removed, _ = fetch.evictToFit(maxBytes=3500)
+    assert removed == [other]
+    assert outer.exists() and inner.exists()
+
+
+def test_evictToFit_says_so_when_nothing_more_may_go(
+    tmpCacheRoot: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Everything left is exempt, so the cache stays over its cap. Nothing
+    can be done about that here, but a deployment heading for a full
+    volume should say so in its log rather than in a failed write."""
+    a, b, c = _threeWindows(tmpCacheRoot)
+    with caplog.at_level(logging.INFO, logger="ra_log_explorer.fetch"):
+        removed, _ = fetch.evictToFit(maxBytes=1000, exempt=[b, c])
+    assert removed == [a]
+    assert "Cache: evicted 1 window(s)" in caplog.text
+    assert "nothing left may be evicted" in caplog.text
 
 
 # ----- ensureCacheSchemaCurrent (whole-cache flush on schema bump) ---------

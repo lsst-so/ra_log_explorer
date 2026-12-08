@@ -60,7 +60,8 @@ Sibling docs:
                        ▼
     ┌────────────────────────────┐
     │   fetch.py                 │  parallel per-pod queries, on-disk JSONL cache
-    │   (listPods, fetchAll)     │  + LRU eviction + .partial flag + sidecars
+    │   (listPods, fetchAll)     │  + LRU eviction (after each fetch, and on
+    │                            │  janitor.py's timer) + .partial + sidecars
     └─────────────┬──────────────┘  app logs + k8s/events lifecycle stream
                   │ pods/<pod>.jsonl  +  pods_events/<pod>.jsonl
                   ▼
@@ -136,6 +137,11 @@ Sibling docs:
                       the server starts; populates an exposure ServerState
                       ahead of time. Home mode hands over an empty context.
 
+       janitor.py     cache janitor: a daemon thread serve() starts that
+                      runs server.sweepCache on a timer (free space every
+                      30 s, the cap at least every 5 min), so the cache
+                      volume is held in bounds between fetches too.
+
        exposureTimes.py   dataId → curated ConsDB *exposure record* via
                           a SQL endpoint (SELECT * projected to a useful
                           column subset: obs_end + filter, exp time, image
@@ -173,6 +179,7 @@ Sibling docs:
 | `buildInfo.py`     | Which build is running: `VERSION` (`git describe --tags`, so a release tag names itself and there is no version number to bump) and `GIT_HASH`, both read once at import and served by `GET /api/version`. The image build has no `.git`, so the workflow computes both and the Dockerfile writes them into the package as `_version.txt` and `_gitHash.txt` from its `VERSION` and `GIT_HASH` build args (files rather than `ENV`, which the image contract forbids and the chart could override); a checkout has no such files and asks git (adding `-dirty` to the version for uncommitted changes). `None` when neither answers. The `version` in `pyproject.toml` is packaging metadata only and is not shown anywhere. |
 | `jobs.py`          | `FetchJob` + `JobManager` — the in-process worker pool the browser uses to kick off fetches. One daemon thread per job, an append-only event log per job (guarded by a `threading.Condition`), and the single `stateLock` that guards the keyed-state dicts. `createJob` (exposure), `createNightJob` (dayObs), and `createRangeJob` (start/stop pair) put a `kind` discriminator on each job. |
 | `live.py`          | `LiveNightManager` — the live-mode poller (deployments only; enabled by `RA_LOG_EXPLORER_LIVE_POLL_S > 0`). One daemon thread that incrementally fetches the current night's all-pods logs into a live night dir every tick, queries ConsDB for tonight's exposures per instrument, computes which are *ready* (shutter close + windowAfter ≤ watermark), finalises the night at noon-UTC rollover (verification pass + `_meta.json`), sweeps up nights an earlier restart left unfinalised, and publishes the snapshot `GET /api/live` serves. See *Live mode* below and [caching.md](caching.md) for the on-disk contract. |
+| `janitor.py`       | `CacheJanitor` — one daemon thread, started by `server.serve()`, that keeps the cache under `RA_LOG_EXPLORER_MAX_CACHE_BYTES` and its volume above the `MIN_FREE_BYTES` floor between fetches, not only after them. Checks free space every 30 s (one `statvfs`) and calls `server.sweepCache` when free space is short or at least every 5 min, skipping the walk while the whole filesystem is under the cap. What a sweep spares and what it takes first is `sweepCache` and `fetch.evictToFit`; see *LRU eviction* in [caching.md](caching.md). |
 | `server.py`        | Stdlib `ThreadingHTTPServer` + JSON / SSE endpoints + static files, all mounted under `ServerContext.basePath`. Holds a long-lived `ServerContext` containing the `JobManager` and three LRU `OrderedDict`s of loaded states (`exposureStates: {expId → ServerState}`, `nightStates: {dayObs → NightState}`, `rangeStates: {"start-stop" → RangeState}`). Multiple tabs / dataIds / dayObses / ranges coexist; oldest-by-access gets evicted when `_MAX_LOADED_STATES` (8) of a kind is exceeded, or when all of them together exceed `RA_LOG_EXPLORER_MAX_LOADED_BYTES` (see *Multi-tab support*). |
 | `cli.py`           | Argument parsing + the optional "eager fetch" path (exposure mode only). Builds a `ServerContext` and hands it to `server.serve()`. When `--exposure-id`/`--t-zero` are omitted, hands over an empty context and lets the browser drive. Also hosts the `cache info`/`cache flush` subcommands. |
 | `static/`          | Single-page vanilla JS UI split for clarity: `app.js` (bootstrap, URL routing, browser-history entries, view switching), `home.js` (landing page forms, Tonight panel, progress, site badge, and the admin view's cache browser), `explore.js` (per-exposure timeline + detail drawer), `night.js` (dayObs histograms + failure drilldown), `range.js` (range navigator strip that drives the explore view per selected dataId), plus the two images the page draws: `favicon.png` (the tab icon, declared in the template's `<link rel=icon>`) and `logo.png` (the observatory lockup, shown whole at the top-left of every view's topbar, which is what sets the bar's ~73 px height). Both are downscaled copies of the full-resolution art in `assets/`, because static files are sent with `Cache-Control: no-store` and are therefore re-fetched on every page load. One HTML template (`templates/timeline.html`) holds the home/admin/explore/night sections; the bootstrap shows whichever matches the URL (`/?admin=1` routes to the admin view, which hosts the build panel from `GET /api/version`, the cached-windows table and the flush-cache button). No build step. |
@@ -606,7 +613,10 @@ to the new night. On the summit, one busy night is ~6-9 GiB of JSONL
 on the cache volume (measured: 5.6 GiB for 20261027's 22.7M lines / 542
 pods, 9.25 GiB for 20260711's 35.7M / 576), so the summit's 200 GiB
 volume holds tonight, last night and a couple of weeks of older nights
-plus slices before LRU eviction reclaims the oldest. (BTS nights are 50-150 MiB;
+plus slices before LRU eviction reclaims the oldest. Eviction runs on a
+timer as well as after each fetch, so the nightly growth is reclaimed
+even when nobody is using the app, and never takes tonight or last
+night, which the poller keeps. (BTS nights are 50-150 MiB;
 its 50 GiB volume is ample.) Night mode's own "night so
 far" windows do not accumulate against that: each fetch supersedes the
 last one's, and the fetch-job callback drops the windows it contains,
@@ -1554,6 +1564,20 @@ the Tonight panel is enough. The loser simply waits and then takes the
 winner's result as an ordinary cache hit, so the wait is never longer
 than the fetch it would have duplicated (and its SSE progress stream
 just stays quiet until then).
+
+The **cache janitor** (`janitor.CacheJanitor`, started by `serve()`) is
+a daemon thread for the life of the process. It wakes every
+`CACHE_CHECK_S` and, when a sweep is due, calls `server.sweepCache`,
+which is also what the post-fetch callback calls. So eviction can land
+at any moment, not only after a job, and it stays safe against the
+other threads three ways. Passes are serialised by a lock in
+`fetch.evictToFit`. Windows a non-terminal job is using are exempt,
+and so are the nights the poller pins. A window whose write lock (or a
+nested cache's) is held is passed over, so nothing is deleted from
+under a writer. The janitor takes `stateLock` only to unload loaded
+views over windows it removed. The janitor itself is cheap: one
+`statvfs` per check, and the full cache walk at most every
+`CACHE_WALK_S` unless free space is short.
 
 When live mode is on, one more daemon thread runs for the life of the
 process: the `LiveNightManager` poller. It deliberately stays outside

@@ -62,6 +62,7 @@ from .config import (
     MAX_CACHE_BYTES,
     MAX_LOADED_BYTES,
     MAX_RANGE_SPAN,
+    MIN_FREE_BYTES,
     NIGHT_AOS_POD_REGEX,
     NIGHT_VIEW_AOS,
     NIGHT_VIEWS,
@@ -93,6 +94,7 @@ from .fetch import (
     markCacheViewed,
     writeCacheSchemaSentinel,
 )
+from .janitor import CacheJanitor
 from .jobs import FetchJob, JobManager
 from .live import LiveNightManager
 from .sites import Site, SitesConfigError, siteByCluster, siteByName
@@ -1985,6 +1987,31 @@ def _requireCacheOnDisk(cacheDir: Path) -> None:
         )
 
 
+def sweepCache(ctx: ServerContext, exempt: Iterable[Path] = ()) -> int:
+    """LRU-evict until the cache fits its cap and its volume keeps its floor free.
+
+    Spares ``exempt``, every window a job that hasn't finished is
+    fetching into, reading, or rebuilding from, and the nights the live
+    poller keeps on disk. Evicting one of those would only have the
+    poller pull it from Loki again. Any loaded state whose window goes
+    is dropped with it: a state held in memory over a deleted directory
+    would keep serving its summary while every pod drilldown came back
+    silently empty. Returns the cache's total size afterwards.
+    """
+    keep = list(exempt)
+    for job in ctx.jobs.listJobs():
+        if not job.isTerminal():
+            keep += [p for p in (job.cacheDir, job.rebuildFrom) if p is not None]
+    if ctx.live is not None:
+        keep += ctx.live.pinnedDirs()
+    evicted, cacheBytes = evictToFit(MAX_CACHE_BYTES, exempt=keep, minFreeBytes=MIN_FREE_BYTES)
+    if evicted:
+        with ctx.jobs.stateLock:
+            for gone in evicted:
+                ctx.evictByCacheDir(gone)
+    return cacheBytes
+
+
 def _onFetchComplete(ctx: ServerContext) -> Any:
     """Return a callback that inserts the new ServerState / NightState
     into the context's keyed-state dict after a fetch.
@@ -2019,18 +2046,10 @@ def _onFetchComplete(ctx: ServerContext) -> Any:
         if job.kind == "night":
             for stale in _supersededNightSlices(job):
                 _deleteCacheDir(ctx, stale)
-        # Run LRU eviction so the on-disk total stays at or under the
-        # configured cap. The just-fetched cache is exempted; we
-        # accept a brief over-cap state during the fetch itself and
-        # only sweep at the end. Any loaded state whose window was
-        # evicted is dropped with it — a state held in memory over a
-        # deleted directory would keep serving its summary while every
-        # pod drilldown came back silently empty.
-        evicted, cacheBytes = evictToFit(MAX_CACHE_BYTES, exempt=[job.cacheDir])
-        if evicted:
-            with ctx.jobs.stateLock:
-                for gone in evicted:
-                    ctx.evictByCacheDir(gone)
+        # Sweep now rather than leave it to the janitor's next walk: a
+        # fetch is the one thing that can put gigabytes on the disk at
+        # once. The just-fetched cache is exempt.
+        cacheBytes = sweepCache(ctx, exempt=[job.cacheDir])
         summaries = parser.summarizeAll(
             job.cacheDir,
             keep=_nightPodFilter(job.nightView) if job.kind == "night" else None,
@@ -3065,6 +3084,7 @@ def serve(host: str, port: int, ctx: ServerContext) -> None:
     handler = _makeHandler(ctx)
     httpd = ThreadingHTTPServer((host, port), handler)
     log.info("Serving on http://%s:%d%s/ (Ctrl-C to stop)", host, port, ctx.basePath)
+    CacheJanitor(sweep=lambda: sweepCache(ctx)).start()
     site = ctx.site()
     threading.Thread(
         target=checkLokiAccess,

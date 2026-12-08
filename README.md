@@ -248,7 +248,10 @@ deletes that one window; *flush entire cache* above the table wipes the
 lot. Nothing here needs tending: the server LRU-evicts the
 least-recently-viewed windows on its own once the on-disk total exceeds
 `RA_LOG_EXPLORER_MAX_CACHE_BYTES` (5 GiB by default, and not something
-the browser can set — see [Configuration](#configuration)).
+the browser can set — see [Configuration](#configuration)), or once the
+disk the cache is on has less than 4 GiB free. It checks after every
+fetch and on a timer, so the cache stays in bounds when nobody is using
+the app too.
 
 ## Eager mode (CLI-driven, useful for scripting)
 
@@ -647,6 +650,16 @@ The tool caches per-pod Loki output under `~/.cache/ra_log_explorer/`
 window — or any narrower window inside an existing cached one — is
 instant.
 
+Least-recently-viewed windows are evicted to keep the cache under
+`RA_LOG_EXPLORER_MAX_CACHE_BYTES` and to keep at least 4 GiB free on the
+disk it lives on. The server checks after every fetch, and on a timer
+of its own: free space every 30 seconds, the cap at least every five
+minutes. So a long-running server, which in live mode writes a whole
+night every night, keeps within bounds even with nobody using it.
+Nothing a job is still using is evicted, and in live mode neither are
+tonight's and last night's logs. When nothing more may go, the server
+log says so (`Cache: … nothing left may be evicted`).
+
 The cache layout, reuse rules, and `.partial` flag are described in
 [architecture/caching.md](architecture/caching.md).
 
@@ -799,6 +812,15 @@ every line — it works around a Loki bug that silently drops lines on wide
 busy windows by fetching in verified single-batch time-chunks — so it
 either gets the whole window or tells you which pods it couldn't, never a
 silent truncation.)
+
+**"Cache: … and nothing left may be evicted"** in the server log — the
+cache is over `RA_LOG_EXPLORER_MAX_CACHE_BYTES`, or its disk has less
+than 4 GiB free, and everything left is in use: windows jobs are
+reading, a window being written, or (in live mode) tonight's and last
+night's logs. It clears as jobs finish. If it persists, the cap is too
+small to hold two nights plus the day's slices; raise it (deployed,
+grow the volume it is derived from) or flush older windows from the
+admin page.
 
 **Cache hit when you didn't expect one** — the tool reuses any
 *superset* of the requested window. If you specifically want to refetch,

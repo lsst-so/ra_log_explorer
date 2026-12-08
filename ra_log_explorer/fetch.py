@@ -1726,6 +1726,17 @@ def cacheDuSizeBytes(root: Path) -> int:
     return cacheSizes(root)[0]
 
 
+def diskUsage(root: Path) -> tuple[int, int]:
+    """``(used, free)`` bytes on the filesystem holding ``root``.
+
+    ``free`` is what an unprivileged writer can still use. The app does
+    not run as root, so blocks the filesystem reserves for root are as
+    good as full.
+    """
+    usage = shutil.disk_usage(root)
+    return usage.used, usage.free
+
+
 def cacheSizes(root: Path) -> tuple[int, dict[Path, int]]:
     """Total bytes under the cache root, and per cache window, in one walk.
 
@@ -1987,15 +1998,24 @@ def dropLiveSidecarsUnder(target: Path) -> None:
             pass
 
 
-def evictToFit(maxBytes: int, exempt: Iterable[Path] = ()) -> tuple[list[Path], int]:
-    """Evict the least-recently-viewed cache windows until the on-disk
-    total is at or below ``maxBytes``.
+# One eviction pass at a time. The janitor's and a finishing job's would
+# otherwise each size the tree and evict against their own total, between
+# them taking up to twice what the cache was over by.
+_evictLock = threading.Lock()
 
-    Caches in ``exempt`` are never removed — used to spare the cache
-    that was just fetched. (It would just be re-fetched on the next
-    request, which defeats the point of having any limit at all.) Nor
-    is any window holding one: a night-mode cache is nested in its
-    night's window dir, and removing that removes it too.
+
+def evictToFit(maxBytes: int, exempt: Iterable[Path] = (), minFreeBytes: int = 0) -> tuple[list[Path], int]:
+    """Evict the least-recently-viewed cache windows until the on-disk
+    total is at or below ``maxBytes`` and the filesystem holding the
+    cache has at least ``minFreeBytes`` free.
+
+    Caches in ``exempt`` are never removed — the cache just fetched, the
+    windows jobs are still reading, the nights the live poller keeps.
+    Nor is any window holding one: a night-mode cache is nested in its
+    night's window dir, and removing that removes it too. A window
+    something is writing into right now (whatever holds its
+    :func:`windowWriteLock`, or the lock of a cache nested in it) is
+    passed over rather than waited for.
 
     Caches without a ``_last_viewed.txt`` sidecar are treated as
     oldest — they've never been opened, so they're the safest to drop.
@@ -2010,65 +2030,119 @@ def evictToFit(maxBytes: int, exempt: Iterable[Path] = ()) -> tuple[list[Path], 
     """
     root = cache_root()
     exemptR = {p.resolve() for p in exempt}
-    total, sizes = cacheSizes(root)
-    if total <= maxBytes:
-        return [], total
-    # Sort by (last-viewed ASC, nested before its window, dir name) so
-    # untouched caches go first and ties are broken stably. Untouched
-    # caches get an epoch-zero sentinel so they precede everything. A
-    # nested cache goes before its window on a tie because removing it
-    # alone may be enough, where removing the window takes both.
-    epoch = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
-    candidates: list[tuple[dt.datetime, bool, Path]] = []
-    for d in _iterCacheDirs(root):
-        dR = d.resolve()
-        if any(e.is_relative_to(dR) for e in exemptR):
-            continue
-        lv = getCacheLastViewed(d) or epoch
-        isWindow = not d.name.startswith("pods=")
-        if isWindow:
-            # Evicting a window takes the night caches nested in it, so it
-            # is as recent as the most recent of them. Read here rather
-            # than stamped on the window at each view: that would cost a
-            # write per view, and the window's own stamp is the one the
-            # admin table shows.
-            try:
-                for inner in d.iterdir():
-                    if inner.is_dir() and inner.name.startswith("pods="):
-                        lv = max(lv, getCacheLastViewed(inner) or epoch)
-            except OSError:
-                pass  # deleted since it was listed (an admin delete); its own stamp will do
-        candidates.append((lv, isWindow, d))
-    candidates.sort(key=lambda x: (x[0], x[1], x[2].name))
-    removed: list[Path] = []
-    for _, _, d in candidates:
-        if total <= maxBytes:
-            break
-        if not d.exists():
-            continue  # a night cache nested in a window evicted before it
-        sz = sizes.get(d, 0)
-        # Sidecar first: a finalised live night is an ordinary evictable
-        # window, but if its rmtree fails part-way the surviving sidecar
-        # would vouch for files that are gone — and every slice taken
-        # from it would be short while claiming to be complete.
-        dropLiveSidecarsUnder(d)
-        try:
-            shutil.rmtree(d)
-        except OSError:
-            continue
-        removed.append(d)
-        total -= sz
-        if d.parent in sizes:
-            # The enclosing window's size counts its nested night caches.
-            sizes[d.parent] -= sz
-        # Tidy up newly-empty parents (cluster/, namespace/, and the
-        # window dir for night caches whose pods= subdir we just
-        # removed).
-        parent = d.parent
-        while parent != root and parent.exists() and not any(parent.iterdir()):
-            try:
-                parent.rmdir()
-            except OSError:
+    with _evictLock:
+        total, sizes = cacheSizes(root)
+
+        def short() -> bool:
+            return total > maxBytes or (minFreeBytes > 0 and diskUsage(root)[1] < minFreeBytes)
+
+        if not short():
+            return [], total
+        # Sort by (last-viewed ASC, nested before its window, dir name) so
+        # untouched caches go first and ties are broken stably. Untouched
+        # caches get an epoch-zero sentinel so they precede everything. A
+        # nested cache goes before its window on a tie because removing it
+        # alone may be enough, where removing the window takes both.
+        epoch = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+        candidates: list[tuple[dt.datetime, bool, Path]] = []
+        for d in _iterCacheDirs(root):
+            dR = d.resolve()
+            if any(e.is_relative_to(dR) for e in exemptR):
+                continue
+            lv = getCacheLastViewed(d) or epoch
+            isWindow = not d.name.startswith("pods=")
+            if isWindow:
+                # Evicting a window takes the night caches nested in it, so it
+                # is as recent as the most recent of them. Read here rather
+                # than stamped on the window at each view: that would cost a
+                # write per view, and the window's own stamp is the one the
+                # admin table shows.
+                try:
+                    for inner in d.iterdir():
+                        if inner.is_dir() and inner.name.startswith("pods="):
+                            lv = max(lv, getCacheLastViewed(inner) or epoch)
+                except OSError:
+                    pass  # deleted since it was listed (an admin delete); its own stamp will do
+            candidates.append((lv, isWindow, d))
+        candidates.sort(key=lambda x: (x[0], x[1], x[2].name))
+        removed: list[Path] = []
+        freed = 0
+        for _, _, d in candidates:
+            if not short():
                 break
-            parent = parent.parent
-    return removed, total
+            if not d.exists():
+                continue  # a night cache nested in a window evicted before it
+            held = _lockForEviction(d)
+            if held is None:
+                continue
+            sz = sizes.get(d, 0)
+            try:
+                # Sidecar first: a finalised live night is an ordinary evictable
+                # window, but if its rmtree fails part-way the surviving sidecar
+                # would vouch for files that are gone — and every slice taken
+                # from it would be short while claiming to be complete.
+                dropLiveSidecarsUnder(d)
+                try:
+                    shutil.rmtree(d)
+                except OSError:
+                    continue
+            finally:
+                for lock in held:
+                    lock.release()
+            removed.append(d)
+            total -= sz
+            freed += sz
+            if d.parent in sizes:
+                # The enclosing window's size counts its nested night caches.
+                sizes[d.parent] -= sz
+            # Tidy up newly-empty parents (cluster/, namespace/, and the
+            # window dir for night caches whose pods= subdir we just
+            # removed).
+            parent = d.parent
+            while parent != root and parent.exists() and not any(parent.iterdir()):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        if removed:
+            log.info(
+                "Cache: evicted %d window(s), %s; now %s (cap %s)",
+                len(removed),
+                humanBytes(freed).strip(),
+                humanBytes(total).strip(),
+                humanBytes(maxBytes).strip(),
+            )
+        if short():
+            log.warning(
+                "Cache: %s (cap %s) with %s free (floor %s), and nothing left may be evicted:"
+                " the rest is in use, being written, or kept by the live poller",
+                humanBytes(total).strip(),
+                humanBytes(maxBytes).strip(),
+                humanBytes(diskUsage(root)[1]).strip(),
+                humanBytes(minFreeBytes).strip(),
+            )
+        return removed, total
+
+
+def _lockForEviction(d: Path) -> list[threading.RLock] | None:
+    """Take the write locks of ``d`` and every cache nested in it, without waiting.
+
+    ``None``, holding none of them, if any is taken: something is writing
+    there, and deleting the tree would pull files out from under it.
+    """
+    paths = [d]
+    if not d.name.startswith("pods="):
+        try:
+            paths += [p for p in d.iterdir() if p.is_dir() and p.name.startswith("pods=")]
+        except OSError:
+            return None  # deleted since it was listed
+    held: list[threading.RLock] = []
+    for p in paths:
+        lock = windowWriteLock(p)
+        if not lock.acquire(blocking=False):
+            for h in held:
+                h.release()
+            return None
+        held.append(lock)
+    return held

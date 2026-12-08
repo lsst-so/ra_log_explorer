@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
 import logging
 import shutil
@@ -2692,3 +2693,65 @@ def test_a_dead_fetchs_dir_is_re_pulled_over_and_never_adopted(
     )
     assert list((nightDir / fetch.PODS_EVENTS_DIR_NAME).iterdir()) == []
     assert json.loads((nightDir / fetch.META_NAME).read_text())["pod_lines"] == {"pod-a": 3}
+
+
+# ----- what eviction must leave alone ----------------------------------------
+
+
+def _nightPath(dayObs: int) -> Path:
+    return windowCachePath(
+        "yagan",
+        "rapid-analysis",
+        fetch._fmtLogcliTime(dayObsStartUtc(dayObs)),
+        fetch._fmtLogcliTime(dayObsEndUtc(dayObs)),
+    )
+
+
+def test_pinnedDirs_names_tonight_and_every_night_the_poller_keeps(tmpCacheRoot: Path) -> None:
+    keeper = live.LiveNightManager(
+        site=_site(), username="u", workers=2, pollS=60.0, lagS=0.0, backfillPrevious=True
+    )
+    assert keeper.pinnedDirs(_t(10)) == [_nightPath(20260710), _nightPath(20260711)]
+    # An older night whose re-pull is running, or failed and waits its turn.
+    keeper._backfillDayObs = 20260708
+    keeper._backfillRetries = [20260705]
+    assert keeper.pinnedDirs(_t(10)) == [_nightPath(d) for d in (20260705, 20260708, 20260710, 20260711)]
+    # Pinned to a staged night, there is no previous night to keep.
+    staged = live.LiveNightManager(
+        site=_site(),
+        username="u",
+        workers=2,
+        pollS=60.0,
+        lagS=0.0,
+        fixedDayObs=20260601,
+        backfillPrevious=True,
+    )
+    assert staged.pinnedDirs(_t(10)) == [_nightPath(20260601)]
+
+
+def test_a_sweep_leaves_last_night_but_not_the_night_before(
+    siteCatalog: FakeSiteCatalog, tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finalised, last night is an ordinary window with a ``_meta.json``,
+    and as often as not the least recently viewed one. Evicted, the poller
+    would start pulling it from Loki again on its next tick, and a sweep
+    under the same pressure would evict it again. The night before it
+    is nobody's to keep."""
+    nights = {}
+    for dayObs in (20260709, 20260710):
+        nightDir = _makeNightDir(tmpCacheRoot, dayObs=dayObs, podTimes={"pod-a": [dayObsStartUtc(dayObs)]})
+        (nightDir / fetch.META_NAME).write_text(
+            json.dumps({"fetchSchemaVersion": fetch.CACHE_SCHEMA_VERSION})
+        )
+        fetch.markCacheViewed(nightDir, when=dt.datetime(2020, 1, 1, tzinfo=UTC))
+        nights[dayObs] = nightDir
+    monkeypatch.setattr(server, "MAX_CACHE_BYTES", 0)
+    ctx = server.ServerContext(jobs=JobManager(), sites=siteCatalog.catalog, siteName=siteCatalog.defaultName)
+    keeper = live.LiveNightManager(
+        site=_site(), username="u", workers=2, pollS=60.0, lagS=0.0, backfillPrevious=True
+    )
+    monkeypatch.setattr(keeper, "pinnedDirs", functools.partial(keeper.pinnedDirs, _t(10)))
+    ctx.live = keeper
+    server.sweepCache(ctx)
+    assert nights[20260710].exists()
+    assert not nights[20260709].exists()
