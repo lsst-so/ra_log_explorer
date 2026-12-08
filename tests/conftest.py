@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from ra_log_explorer import sites
+from ra_log_explorer import fetch, sites
 
 DATA_DIR = Path(__file__).parent / "data"
 
@@ -109,11 +109,16 @@ def tmpCacheRoot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pa
     """Redirect `cache_root()` to a per-test scratch directory.
 
     Reset the cache between tests so superset-cache lookups can't leak
-    fixtures from one test into another.
+    fixtures from one test into another. The scratch directory sits on
+    whatever disk the tests run on, so its free space is reported as
+    plentiful: eviction's free-space floor would otherwise make a test's
+    outcome depend on how full that disk is. Tests of the floor set
+    their own.
     """
     root = tmp_path / "cache_root"
     root.mkdir()
     monkeypatch.setenv("RA_LOG_EXPLORER_CACHE", str(root))
+    monkeypatch.setattr(fetch, "diskUsage", lambda _root: (0, 1 << 60))
     yield root
     # Cleanup is automatic via tmp_path, but be paranoid in case the
     # test under examination clobbers our env var.

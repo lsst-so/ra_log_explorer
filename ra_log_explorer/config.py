@@ -62,6 +62,16 @@ def _envFloat(name: str, default: float) -> float:
 # the container sets LOKI_USERNAME and nobody has to type it into the UI.
 DEFAULT_USERNAME = os.environ.get("LOKI_USERNAME") or "merlin"
 DEFAULT_WORKERS = _envInt("RA_LOG_EXPLORER_WORKERS", 8)
+# Worker processes that parse pod logs (see ``parse.summarizeAll``).
+# Parsing is CPU-bound Python, and done on a thread of the server's own
+# process it holds the GIL: every other thread's syscalls then wait out
+# the 5 ms switch interval, one by one, which made a single summit night
+# view stall every fetch, the cache listing and the live poller for half
+# an hour. Deployed, set it below the container's CPU limit so the
+# server and the poller keep a core. 0 parses in-process, for debugging.
+PARSE_WORKERS = _envInt("RA_LOG_EXPLORER_PARSE_WORKERS", min(4, os.process_cpu_count() or 1))
+if PARSE_WORKERS < 0:
+    raise ConfigError(f"RA_LOG_EXPLORER_PARSE_WORKERS must be >= 0; got {PARSE_WORKERS}")
 # Window padding around the user's t-zero. The CLI applies the TAI→UTC
 # conversion internally so t-zero is the actual shutter-close UTC moment;
 # we shouldn't ever need to look at logs from before then for a given
@@ -78,6 +88,41 @@ DEFAULT_WINDOW_AFTER_S = _envFloat("RA_LOG_EXPLORER_WINDOW_AFTER_S", 5 * 60.0)
 # never trips it but small enough that a forgotten browser tab can't fill
 # the disk over weeks.
 MAX_CACHE_BYTES = _envInt("RA_LOG_EXPLORER_MAX_CACHE_BYTES", 5 * 1024 * 1024 * 1024)
+# Free space eviction keeps on the cache's filesystem, whatever the cap
+# says. Measured with statvfs rather than derived from the volume size,
+# so it sees what a percentage of the volume can't: the filesystem's own
+# metadata, any blocks it reserves for root (the app isn't root), and
+# whatever fetches are writing right now. A whole summit night lands at
+# up to ~9 GiB, so this has to cover what can be written between two of
+# the janitor's checks, not a whole fetch. A pass the floor sets off
+# frees up to twice it, so a long fetch doesn't set off one every check.
+MIN_FREE_BYTES = 4 * 1024 * 1024 * 1024
+# The cache janitor (see janitor.py) checks the filesystem's free space
+# every CACHE_CHECK_S and walks the whole cache to hold it under
+# MAX_CACHE_BYTES at least every CACHE_WALK_S. The check is one statvfs,
+# which ext4 answers from in-memory counters with no disk I/O, so it can
+# run often enough that MIN_FREE_BYTES covers what fetches can write
+# between two checks. The walk stats every file (about a second per 250k
+# on a laptop, and a month of summit exposure slices is a million), so it
+# runs rarely. It only has to catch growth no fetch sweeps up after
+# itself, which is the live poller's: under 1 GiB an hour on the summit,
+# plus bursts (re-pulling last night, catching up after a restart) that
+# the floor is there for.
+CACHE_CHECK_S = 30.0
+CACHE_WALK_S = 3600.0
+# How soon the janitor tries again after a pass left free space under the
+# floor because everything left was in use. Not every check, which would
+# walk the cache twice a minute and free nothing; not the walk interval
+# either, an hour in which a night ending or a job finishing can make
+# gigabytes evictable while fetches run the volume dry.
+CACHE_FLOOR_RETRY_S = 300.0
+# Ceiling on the memory parsed views (exposures, nights, ranges) hold in
+# the serving process; past it the least recently used are unloaded (see
+# ``server.ServerContext``). The SFM half of a summit night is ~1 GiB
+# parsed, so a count of loaded views bounds nothing. Deployed, keep it
+# well under the container's memory limit: a parse briefly holds a view
+# twice, and the parse workers need room as well.
+MAX_LOADED_BYTES = _envInt("RA_LOG_EXPLORER_MAX_LOADED_BYTES", 2 * 1024 * 1024 * 1024)
 DEFAULT_HTTP_PORT = 8780
 # Env var naming the URL prefix the app is served under. Empty (the local
 # default) means "served at the root"; a deployment sharing a hostname with

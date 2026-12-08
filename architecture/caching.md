@@ -13,9 +13,10 @@ repeat runs into instant loads.
 ├── _cache_schema_version.txt                      ← schema the cache was built with; a
 │                                                    mismatch flushes the whole tree at startup
 ├── exposure-times/                                ← persistent dataId → ConsDB exposure record
-│   ├── summit.json                                  (obs_end + filter/exp time/img type/…), split
-│   └── bts.json                                     per site so a colliding dataId between scopes
-│                                                    can't return the wrong record
+│   ├── summit/                                      (obs_end + filter/exp time/img type/…), split
+│   │   ├── 20261026.json                            per site so a colliding dataId between scopes
+│   │   └── 20261027.json                            can't return the wrong record, and per dayObs
+│   └── bts/…                                        so no read or write touches the whole history
 └── <cluster>/<namespace>/
     └── <fromSlug>__<toSlug>/                      ← one directory per window
         ├── _meta.json                             ← FetchSpec + fetchSchemaVersion + per-pod
@@ -90,6 +91,9 @@ of the **entire** cache tree:
   cluster trees, plus `exposure-times/`) and rewrites the sentinel,
   printing a one-line notice so the user understands why the next loads
   re-fetch.
+- `DELETE /api/cache` rewrites the sentinel after emptying the tree, so
+  the flush isn't repeated at the next start over whatever was rebuilt
+  in between.
 
 This is deliberately heavier than the per-cache guard, which only
 re-fetches stale windows lazily — one surprise-slow load at a time —
@@ -220,7 +224,14 @@ duplicated. It then decides in order:
    dayObs), which is served clamped to the watermark — "the night so
    far". This step deliberately sits **outside** the window-in-the-past
    gate so the in-progress night qualifies; only `forceRefresh`
-   disables it. The window is materialized by slicing (see *Live night
+   disables it. The clamp applies only while the night is in progress
+   by the clock. A night that has *ended* with its watermark short of
+   its end is being re-pulled from Loki (the previous-night backfill) or
+   awaits the orphan sweep, and the request is for the whole night: a
+   `podRegex` request falls through to a fresh fetch into its own
+   nested `pods=` dir, and the night's own unfiltered window is refused
+   (step 4) with a message naming the re-pull and its watermark, rather
+   than served short and marked complete. The window is materialized by slicing (see *Live night
    dirs*) and returned with `cacheReuse = "night-slice"`; a repeat
    against an unchanged watermark reuses the previous slice as an exact
    hit. When the window to slice *is* the night's own — the watermark
@@ -239,7 +250,15 @@ duplicated. It then decides in order:
    the same inversion `markCacheViewed` on the night dir guards against,
    arriving from the other side. Only strict subsets go, so a watermark
    that regressed (a cache wipe mid-night, one tick of a newly-seen pod
-   failing) leaves the wider directory alone. Any slice failure
+   failing) leaves the wider directory alone. Both halves' slices go:
+   the AOS half's nest at `<window>/pods=<slug>/`, and the SFM half's,
+   unfiltered, are top-level windows of their own, the night so far
+   copied whole, which on the summit is several GiB a click. Top-level
+   windows are also night dirs and exposure and range windows, so an
+   unfiltered one is reclaimed only when its meta records the night it
+   was cut from (`sliceSource`) and it carries no `_live.json`,
+   `_exposure_ids.txt` or `_range.txt` and no nested night cache, which
+   deleting the window would take with it. Any slice failure
    falls through to the steps below (leaving `.partial` in place, so a
    half-copied window can never pass for a hit) — worst case is the
    fetch that would have happened anyway.
@@ -268,7 +287,10 @@ duplicated. It then decides in order:
    Returns the requested directory with `cacheReuse = "none"`. A
    requested directory carrying a `_live.json` is refused outright: it
    belongs to the poller, and a fresh fetch would truncate files it is
-   appending to.
+   appending to. When that night has already ended, the refusal says
+   instead that its logs are still being pulled from Loki, with the
+   watermark they have reached, since that is what the user needs to
+   know (try again in a few minutes).
 
 Steps 2 and 3 ignore any cache whose `fetchSchemaVersion` doesn't match
 the current `CACHE_SCHEMA_VERSION`. That's what keeps a stale snapshot
@@ -426,8 +448,8 @@ reused instead, so the flagged directory is never revisited.
   by `markCacheRange` when a range fetch completes. This is the sole
   marker that tells the `/api/cache` listing to label the window
   `kind: "range"` (rather than `"exposure"`) and deep-link it back to
-  `/?rangeStart=…&rangeStop=…`; `_loadRangeFromCache` uses it to
-  rehydrate a `RangeState` from disk on a reload / deep link, and the
+  `/?rangeStart=…&rangeStop=…`; `_startRangeRebuild` uses it to
+  rebuild a `RangeState` from disk on a reload / deep link, and the
   recorded instrument re-pins the rebuilt state's shutter-close
   lookups — a range is a run of *one* instrument's exposures, and a
   bare lookup on a colliding id would anchor that exposure to the
@@ -435,12 +457,33 @@ reused instead, so the flagged directory is never revisited.
   file is malformed and the dir simply isn't a range cache (see *No
   backwards compatibility* below).
 
-## LRU eviction (size cap)
+## LRU eviction (size cap and free-space floor)
 
-`fetch.evictToFit(maxBytes, exempt=…)` removes the least-recently-
-viewed caches until the on-disk total is at or below `maxBytes`,
-exempting whichever caches the caller passes in (the just-fetched
-one, typically).
+`fetch.evictToFit(maxBytes, exempt=…, minFreeBytes=…)` removes the
+least-recently-viewed caches until the on-disk total is at or below
+`maxBytes` **and** the filesystem holding the cache has at least
+`minFreeBytes` free. It never removes a cache in `exempt`, nor any
+window that contains one: a night-mode cache is nested in its night's
+window dir, so evicting the window would take the exempt cache with it.
+`server.sweepCache` is the one caller, and it exempts:
+
+- the cache a job just fetched;
+- every window a job that hasn't finished is using: fetched into
+  (`job.cacheDir`, set once the fetch returns, so a superset window
+  being parsed counts too) or queued to rebuild from
+  (`job.rebuildFrom`). Each is also stamped as viewed before any job
+  claims it, which covers the moments before it does: `fetchAll`
+  stamps whatever window it hands back (under that window's write
+  lock, except a superset's), and the rebuild starters stamp the
+  window before creating the job;
+- the nights the live poller keeps (`LiveNightManager.pinnedDirs`):
+  tonight, last night, and any older night whose re-pull is running or
+  queued. Last night is finalised, so it carries a `_meta.json` and is
+  an ordinary candidate, often the least recently viewed one. Evicted,
+  the poller would start pulling it from Loki again on its next tick,
+  and a sweep under the same pressure would evict it again.
+
+Details:
 
 - `maxBytes` is `config.MAX_CACHE_BYTES`, from
   `$RA_LOG_EXPLORER_MAX_CACHE_BYTES` (5 GiB if unset). Deployed, the
@@ -449,23 +492,129 @@ one, typically).
   has more room than the PVC actually gives it. It is not settable at
   runtime and there is no UI for it — see
   [architecture.md](architecture.md#configuration).
-- Order: `(last-viewed ASC, dir name)`. Caches without a
-  `_last_viewed.txt` sidecar are treated as oldest — they've never
-  been opened, so they're the safest to drop.
-- The eviction pass runs as part of the post-fetch callback
-  (`_onFetchComplete`), exempting the just-fetched cache. Brief
-  over-cap states during a fetch are acceptable.
+- `minFreeBytes` is `config.MIN_FREE_BYTES` (4 GiB), a constant rather
+  than configuration. The cap is a share of the volume. It can't see
+  the filesystem's own metadata, any blocks reserved for root (the app
+  isn't root; ext4 defaults to 5%, though ceph-csi formats RBD volumes
+  with none), or what fetches are writing right now, and any of those
+  can fill the volume while the cache is under its cap. The floor is
+  measured with `statvfs` (`fetch.diskUsage`, the bytes an unprivileged
+  writer can still use), so it sees all of them. Locally the cache
+  shares a disk with everything else, so the floor also means a nearly
+  full laptop disk gets the cache back. A pass the floor sets off frees
+  up to **twice** it: stopping at the floor itself would let the next
+  minute of a long fetch's writes set off another full walk, and
+  another, for as long as the fetch ran.
+- Order: `(last-viewed ASC, nested before its window, dir name)`.
+  Caches without a `_last_viewed.txt` sidecar are treated as oldest:
+  they've never been opened, so they're the safest to drop. So is a
+  dead fetch's `.partial` window (see below). Removing a
+  window removes the night caches nested in it (`pods=<slug>/`), so a
+  window's recency is the latest of its own stamp and theirs. A night
+  dir nobody opens directly is therefore not cold while its AOS half
+  is in daily use. This is read from the nested sidecars at eviction
+  time rather than stamped on the window at each view, which would cost
+  a write per view and change the window's own `_last_viewed`, the one
+  the admin table shows. A nested cache is ordered by its own stamp, so
+  a cold one is evicted alone and its window stays. At equal recency
+  the nested cache goes first, since removing it alone may be enough.
+- **When it runs.** At the end of every fetch, in the post-fetch
+  callback (`_onFetchComplete`), since a fetch is what can put
+  gigabytes on the disk at once. And on a timer, from the
+  `janitor.CacheJanitor` thread `server.serve` starts. That thread
+  checks free space every `config.CACHE_CHECK_S` (30 s), and sweeps
+  whenever free space is short of the floor and at least every
+  `config.CACHE_WALK_S` (an hour) to hold the cap. Its first check runs
+  at startup, so a volume a previous run left full is cleared before
+  anything else tries to write. Without the timer, a live-mode
+  deployment nobody is using would grow by a whole night each night
+  with no pass ever running, until the volume was full.
+- **The walk is what's rationed.** Checking free space is one `statvfs`
+  (~1.5 µs), which ext4 answers from in-memory counters without
+  touching the disk. Sizing the cache stats every file (about a second
+  per 250k files on a laptop, and a month of summit exposure slices is
+  around a million). An hour between walks is ample because the timed
+  walk only has to catch growth no fetch sweeps up after itself, which
+  is the live poller's: under 1 GiB an hour on the summit. Faster
+  growth (several fetches at once, the poller re-pulling last night or
+  catching up after a restart) is what the floor is for, and the 30 s
+  check catches that. A timed pass also skips the walk entirely when
+  the whole filesystem holds no more than the cap, because the cache
+  inside it can't hold more either. A sweep that leaves free space
+  short found everything left in use at that moment. The janitor
+  retries every `config.CACHE_FLOOR_RETRY_S` (5 min) rather than every
+  check, which would walk the cache twice a minute for nothing, and
+  rather than waiting the walk interval, an hour in which a night
+  ending or a job finishing can make gigabytes evictable. It retries at
+  once if free space recovers and then runs short again.
+- **One pass at a time.** A module-level lock serialises passes. Two
+  concurrent passes would each size the tree and evict against their
+  own total, removing up to twice the overage between them.
+- **A window being written is passed over.** A pass can land at any
+  moment, so before removing a window it takes the window's write lock
+  (`windowWriteLock`), and the lock of every cache nested in it,
+  without waiting. If any is held, the window is skipped for the next
+  candidate. A window can carry a `_meta.json` while something writes
+  into it again: a refetch over a dead fetch's window, or the poller's
+  re-pull over a night. The poller finalising an orphan night (one a
+  restart left unfinalised, and which no pin covers) holds that lock
+  too, since the night becomes a candidate the moment its `_meta.json`
+  is written, before its finalised sidecar is.
+- **Checked again just before it goes.** A pass walks the whole cache
+  before removing anything, which takes seconds at summit scale, and a
+  window can come into use meanwhile. So `exempt` is a callable that
+  `evictToFit` asks again for each window under that window's lock,
+  and a window whose stamp has moved since the walk ordered it (viewed
+  in between) is kept.
+- **A night deleted under a slice fails the slice.** Slicing reads the
+  source night without its lock (the poller's re-pull can hold that
+  for minutes), so a night can still be evicted mid-slice. The slicer
+  works from the sidecar it already read, and a pod the sidecar
+  records with bytes but whose file is gone raises instead of being
+  skipped. The slice keeps its `.partial` and the request falls back to
+  a fetch, rather than a short slice being written as complete and
+  served as an exact hit from then on.
+- **A delete something wrote into is finished.** A view stamping
+  `_last_viewed.txt` during an `rmtree` makes it fail with ENOTEMPTY
+  after the meta and pod files are gone. A second pass takes what the
+  first left, and once neither `_meta.json` nor `.partial` survives the
+  window counts as removed, so its loaded views go with it.
+- **Dead fetches are reclaimed.** A window holding `.partial` and no
+  `_meta.json` is a candidate too. A fetch still writing it holds its
+  lock and is passed over, so any other is a fetch that died (killed,
+  or failed writing its meta to a full disk) and nothing else would
+  ever reclaim it. It counts as never used. A night the poller hasn't
+  finalised (sidecar, no meta) is not a candidate.
+- Loaded states over an evicted window are unloaded with it, including
+  a night cache nested in it, and a job whose own window is evicted
+  (or deleted from the admin page) while it is still parsing fails
+  instead of publishing a view of a directory that is gone.
+- Each pass that evicts logs what it took and the total left
+  (`Cache: evicted …`). A pass that still can't get under the cap or
+  above the floor logs a warning saying so, since everything left is in
+  use, being written, or pinned by the poller.
 - Empty per-cluster, per-namespace, and (for night mode) per-window
   parent directories are pruned as their child windows go away.
+- The tree is walked **once** per pass (`fetch.cacheSizes`, which sizes
+  the total and every window together) and the post-eviction total is
+  returned, so the caller's state can report the cache size without a
+  second walk. At summit scale that matters: a night is ~1,100 files and
+  each exposure slice several hundred.
+- Every walk of the cache tree (eviction's, the admin listing, the
+  rebuild lookups, superset search) skips a window deleted between
+  being listed and being looked inside, rather than raising.
 - **Not everything on the volume is evictable.** The total is measured
-  over the whole tree, but only directories carrying a `_meta.json` are
-  candidates — so the in-progress live night (which has none until
-  finalisation) and `exposure-times/` count against the cap without
-  ever being reclaimable. Eviction makes one pass and stops, so a cap
-  set below that floor doesn't spin; it just evicts every *other*
-  window and stays over. With live mode on, leave the cap comfortably
-  above one night's ~9 GiB, which is what deriving it from the volume
-  size already does.
+  over the whole tree, but only directories carrying a `_meta.json` (or
+  a dead fetch's `.partial`) are candidates. So the in-progress live
+  night (which has none until
+  finalisation), the nights the poller pins, and `exposure-times/` all
+  count against the cap without ever being reclaimable. Eviction makes
+  one pass and stops, so a cap set below what is pinned doesn't spin:
+  it evicts every *other* window, stays over, and logs the warning
+  above. With live mode on, leave the cap comfortably above **two**
+  nights plus the day's slices. A summit night is ~6-9 GiB (5.6 GiB for
+  20261027's 22.7M lines, and 1.5x that is to be expected). The deployed
+  summit volume is sized for a couple of weeks of nights.
 
 ## What's stable across reruns
 
@@ -494,8 +643,9 @@ one, typically).
 - When testing fetch behaviour itself (e.g. the partial-flag
   handling).
 
-- When disk pressure matters above the configured cap. (Below the
-  cap, LRU eviction handles it automatically.) Each exposure
+- When disk pressure matters more than the configured cap allows for.
+  (Otherwise LRU eviction keeps the cache under its cap, and the volume
+  above its free-space floor, on its own.) Each exposure
   window is roughly 40–50 MiB; a live-built all-pods night is ~9 GiB
   (measured: 35.7M lines / 576 pods for dayObs 20260711), of which
   ~8.7 GiB is the 378 SFM workers — so an AOS night cache, which
@@ -521,8 +671,9 @@ poller opens it again from scratch.
 
 ## The exposure-time cache
 
-`<cache_root>/exposure-times/<siteName>.json` maps `dataId → curated
-ConsDB exposure record` across runs, split per site. Each record is the
+`<cache_root>/exposure-times/<siteName>/<dayObs>.json` maps `dataId →
+curated ConsDB exposure record` across runs, split per site and per
+night. Each record is the
 `EXPOSURE_RECORD_COLUMNS` projection of the row — `obs_end` (the
 shutter-close TAI t-zero) plus the human-facing properties (filter, exp
 time, image type, program, reason, group/index, pointing, seeing) that
@@ -537,16 +688,27 @@ outside the cluster/namespace tree because:
   what makes the home page work for users who don't have an RSP
   token configured.
 
-The cache is split per site (`exposure-times/summit.json`,
-`exposure-times/bts.json`) because a 13-digit dataId is meaningful
+The cache is split per site (`exposure-times/summit/`,
+`exposure-times/bts/`) because a 13-digit dataId is meaningful
 *within* a site, not globally: BTS simulated exposures can carry an
 id that also exists on the summit, with a completely different record.
-`lookupCachedRecord(..., siteName=...)` and `storeCachedRecord[s](...,
+`lookupCachedRecord[s](..., siteName=...)` and `storeCachedRecord[s](...,
 siteName=...)` enforce the split at every call site, so the wrong-site
 value can never leak in.
 
-Unlike the window caches this file is *not* disposable, so it is the one
-thing here written with care: every merge takes a process-wide lock and
+Within a site it is split again by **dayObs**, the leading eight digits
+of every dataId (`dayObsOfDataId`). A single per-site file grows by a
+night of records every night the live poller runs, and was read whole
+for every lookup and rewritten whole for every store: on the summit
+that meant tens of megabytes of `json.loads`, holding the GIL, once per
+dataId of a night view, plus a full rewrite on every poll that brought
+a new exposure. One file per night bounds both at one night's records
+(~1-2 MB). Anything resolving many ids at once (a night view, a range,
+the shutter-close prefetch) goes through `lookupCachedRecords`, which
+reads each night's file once rather than once per id.
+
+Unlike the window caches these files are *not* disposable, so they are the
+one thing here written with care: every merge takes a process-wide lock and
 lands via a temp file and `os.replace`. Several threads write it in a
 deployed process — request threads resolving a dataId, a fetch job's
 night/range prefetch, the live poller's per-tick exposure list — and two

@@ -105,7 +105,7 @@ chmod 600 ~/.lsst/manke-token.txt
 ```
 
 Once a dataId has been resolved on this machine it is cached on disk
-per-site (under `~/.cache/ra_log_explorer/exposure-times/<site>.json`),
+per site and night (under `~/.cache/ra_log_explorer/exposure-times/<site>/<dayObs>.json`),
 so subsequent lookups for the same id work without the token. Exposure
 end-times are immutable once recorded, so the cache never goes stale.
 Sites have separate cache files so a colliding bare dataId between
@@ -248,7 +248,10 @@ deletes that one window; *flush entire cache* above the table wipes the
 lot. Nothing here needs tending: the server LRU-evicts the
 least-recently-viewed windows on its own once the on-disk total exceeds
 `RA_LOG_EXPLORER_MAX_CACHE_BYTES` (5 GiB by default, and not something
-the browser can set — see [Configuration](#configuration)).
+the browser can set — see [Configuration](#configuration)), or once the
+disk the cache is on has less than 4 GiB free. It checks after every
+fetch and on a timer, so the cache stays in bounds when nobody is using
+the app too.
 
 ## Eager mode (CLI-driven, useful for scripting)
 
@@ -297,14 +300,22 @@ The browser app has three views:
   with a single *advanced options* disclosure holding the shared window
   pads and the range-of-exposures form) and **Night processing**
   (investigate a whole night, AOS pods or everything else), each with
-  its own inline progress bar.
+  its own inline progress bar. A link or reload to a view the server
+  has cached but not loaded (after a restart, or once other views have
+  pushed it out of memory) also lands here, showing *Loading from the
+  cache...* on the matching card while the server re-reads it, then
+  opens the view. On the summit the SFM half of a night takes about a
+  minute.
   Below them, on a deployment running live mode, sits the **Tonight**
   panel: every exposure taken so far tonight, newest first, with a
   ready/wait status chip, refreshing itself every 30 s while the page
   is open — see *Live mode (deployments)* below.
 - **Admin view** — `/?admin=1`, linked from the home topbar (no
-  separate permissions; anyone can open it). Hosts the cached-windows
-  table — every log window on disk, per-row delete — and a *flush
+  separate permissions; anyone can open it). A *Deployment* panel at
+  the top names the running build — its version (`git describe`, so
+  `v0.2.0` for a release and `v0.2.0-30-ge16e6c9` for a commit after
+  it) and the commit it was built from, linked on GitHub. Below it, the
+  cached-windows table — every log window on disk, per-row delete — and a *flush
   entire cache* button. Caching is invisible to day-to-day use; this
   page is for operators.
 - **Explore view** — the timeline + detail drawer for one loaded
@@ -315,7 +326,9 @@ The browser app has three views:
   it raised a traceback), plus ◀/▶ buttons and the ←/→ arrow keys to
   step between them. Each exposure's timeline is anchored at its own
   shutter close, so the `Δt₀ = 0` line always sits on the exposure
-  you're looking at.
+  you're looking at. If the server has unloaded the range since the tab
+  opened, picking a chip goes through *Loading from the cache...* on
+  the home page and comes back to the range on that exposure.
 - **Night view** — the dayObs-wide failure breakdown and Δshutter
   histograms, plus data-completeness banners: an incomplete-fetch
   warning, and a "gather-only" warning listing any dataIds whose
@@ -603,7 +616,9 @@ last change how everyone else's fetches behave.
 | `LOKI_USERNAME` | Loki basic-auth user | `merlin` |
 | `RA_LOG_EXPLORER_CACHE` | cache root | `~/.cache/ra_log_explorer` |
 | `RA_LOG_EXPLORER_MAX_CACHE_BYTES` | LRU eviction ceiling | 5 GiB |
+| `RA_LOG_EXPLORER_MAX_LOADED_BYTES` | memory parsed views may hold before the least recently used are unloaded | 2 GiB |
 | `RA_LOG_EXPLORER_WORKERS` | parallel fetch workers | `8` |
+| `RA_LOG_EXPLORER_PARSE_WORKERS` | processes that parse pod logs; keep below the CPU limit; `0` parses in-process | `min(4, CPUs)` |
 | `RA_LOG_EXPLORER_WINDOW_BEFORE_S` | starting value of the window-before field | `5` |
 | `RA_LOG_EXPLORER_WINDOW_AFTER_S` | starting value of the window-after field | `300` |
 | `RA_LOG_EXPLORER_SITES_FILE` | which site catalog to load | the packaged `sites.toml` |
@@ -635,6 +650,19 @@ The tool caches per-pod Loki output under `~/.cache/ra_log_explorer/`
 window — or any narrower window inside an existing cached one — is
 instant.
 
+Least-recently-viewed windows are evicted to keep the cache under
+`RA_LOG_EXPLORER_MAX_CACHE_BYTES` and to keep at least 4 GiB free on the
+disk it lives on. The server checks after every fetch, and on a timer
+of its own: free space every 30 seconds, the cap at least once an
+hour. So a long-running server, which in live mode writes a whole
+night every night, keeps within bounds even with nobody using it.
+Windows that jobs are using or being written into are left alone, and in
+live mode so are tonight's and last night's logs. In the rare case an
+exposure is being sliced from a night as that night is evicted, the
+slice falls back to fetching from Loki rather than coming up short. When
+nothing more may go, the server log says so (`Cache: … nothing left may
+be evicted`).
+
 The cache layout, reuse rules, and `.partial` flag are described in
 [architecture/caching.md](architecture/caching.md).
 
@@ -665,6 +693,23 @@ fetched through …"). A freshly-restarted server shows *catching up*
 while it backfills from noon UTC; a red banner appears if any pod's
 fetch is failing, ConsDB can't be reached, or an earlier night couldn't
 be tidied up.
+
+The night before tonight is kept on disk too. Whenever it isn't there
+(after a deploy that changes the cache format, after *flush entire
+cache* on the admin page, on a new volume), the server re-pulls it from
+Loki in the background, an hour at a time, while tonight carries on. A
+night you already fetched whole from the form is adopted as it is
+(`Live: adopted dayObs …`) rather than pulled again, and a fetch of it
+that is still running is left alone until the next poll; one that died
+part-way is pulled over. The pod log
+says when a re-pull starts and finishes (`Live: re-pulling dayObs …`,
+`Live: re-pulled dayObs … in N min`), and `/api/live` shows it as
+`backfillDayObs` / `backfillError`. Until it finishes, an exposure from
+last night beyond what has arrived is fetched from Loki as it would be
+without live mode, and so is last night's AOS night view; its SFM view
+answers *"dayObs N has ended but its logs are still being pulled from
+Loki"* until the re-pull is done, rather than showing part of the night
+as if it were all of it.
 
 The night view benefits too: opening the *current* night's dayObs no
 longer re-fetches hours of AOS logs from Loki — it slices "the night so
@@ -709,6 +754,14 @@ and user. Check also that the window is inside Loki's retention (about
 lines from the pod's log in Grafana/Loki or Argo CD. Set
 `RA_LOG_EXPLORER_LOG_LEVEL=DEBUG` to also log every `logcli` call and
 HTTP request.
+
+**"dayObs N has ended but its logs are still being pulled from Loki
+(on disk through …); try again in a few minutes"** — the server is
+re-pulling that night in the background (see [Live mode](#live-mode-deployments))
+and the SFM night view needs all of it. The message names how far the
+re-pull has got; `/api/live` shows the same as `backfillDayObs`. Wait
+for it to finish, or look at the AOS view or an exposure, which fetch
+what they need from Loki directly.
 
 **"No exposure-time record for dataId=N" / ConsDB unreachable** — ConsDB
 either has no row for that id yet or is down. The **manual shutter close**
@@ -763,6 +816,15 @@ busy windows by fetching in verified single-batch time-chunks — so it
 either gets the whole window or tells you which pods it couldn't, never a
 silent truncation.)
 
+**"Cache: … and nothing left may be evicted"** in the server log — the
+cache is over `RA_LOG_EXPLORER_MAX_CACHE_BYTES`, or its disk has less
+than 4 GiB free, and everything left is in use: windows jobs are
+reading, a window being written, or (in live mode) tonight's and last
+night's logs. It clears as jobs finish. If it persists, the cap is too
+small to hold two nights plus the day's slices; raise it (deployed,
+grow the volume it is derived from) or flush older windows from the
+admin page.
+
 **Cache hit when you didn't expect one** — the tool reuses any
 *superset* of the requested window. If you specifically want to refetch,
 pass `--force-refresh`.
@@ -816,6 +878,42 @@ The pinned `logcli` version in the `Dockerfile` is deliberate, not
 tracked to latest — the fetch path works around grafana/loki#17270 by
 reasoning about exactly when `logcli` paginates, so bumping it needs the
 same end-to-end verification a fetch-path change does.
+
+### Releasing
+
+A release is an annotated `vX.Y.Z` tag on `main`. `git describe` turns
+it into the version the admin page shows, so nothing in the code needs
+bumping.
+
+1. **Merge the ticket branch.** If its Phalanx chart change hasn't
+   merged yet, first point the chart check at it:
+   `gh variable set PHALANX_REF --body tickets/DM-NNNNN`. For a push to
+   `main` or a tag, *Check against the Phalanx chart* otherwise renders
+   Phalanx's `main`, which doesn't have the change yet, and when that
+   job fails `build` pushes no image.
+2. **Tag the merge commit:**
+   ```bash
+   git switch main && git pull
+   git tag -a vX.Y.Z -m "One-line summary of the release"
+   git push origin vX.Y.Z
+   ```
+   Once its checks pass, `build.yaml` pushes
+   `ghcr.io/lsst-so/ra_log_explorer:vX.Y.Z`.
+3. **Pin the tag in Phalanx**, in `applications/log-explorer/values-base.yaml`
+   (BTS) and `values-summit.yaml` (summit). Each environment pins its own
+   tag, so they can move one at a time. Remove any ticket-branch pin
+   (`tickets-DM-NNNNN` with `pullPolicy: Always`) before merging. When the
+   chart change is on Phalanx's `main`, `gh variable delete PHALANX_REF`.
+4. **Sync in Argo CD.** Nothing deploys this application automatically.
+   Open `log-explorer` in the environment's Argo CD
+   (`https://base-lsp.lsst.codes/argo-cd`,
+   `https://summit-lsp.lsst.codes/argo-cd`). If its *Target revision*
+   was pointed at a Phalanx branch for testing, set it back to `main`.
+   Then press *Sync*.
+5. **Check** that the admin page's *Deployment* panel shows the new tag.
+   A release that bumps `CACHE_SCHEMA_VERSION` empties the cache when it
+   first starts, and the live poller then pulls the previous night again
+   in the background. Deploy during the day, not just before a night.
 
 ## For developers / contributors
 
