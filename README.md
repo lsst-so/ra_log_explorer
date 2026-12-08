@@ -854,6 +854,42 @@ tracked to latest — the fetch path works around grafana/loki#17270 by
 reasoning about exactly when `logcli` paginates, so bumping it needs the
 same end-to-end verification a fetch-path change does.
 
+### Releasing
+
+A release is an annotated `vX.Y.Z` tag on `main`. `git describe` turns
+it into the version the admin page shows, so nothing in the code needs
+bumping.
+
+1. **Merge the ticket branch.** If its Phalanx chart change hasn't
+   merged yet, first point the chart check at it:
+   `gh variable set PHALANX_REF --body tickets/DM-NNNNN`. For a push to
+   `main` or a tag, *Check against the Phalanx chart* otherwise renders
+   Phalanx's `main`, which doesn't have the change yet, and when that
+   job fails `build` pushes no image.
+2. **Tag the merge commit:**
+   ```bash
+   git switch main && git pull
+   git tag -a vX.Y.Z -m "One-line summary of the release"
+   git push origin vX.Y.Z
+   ```
+   Once its checks pass, `build.yaml` pushes
+   `ghcr.io/lsst-so/ra_log_explorer:vX.Y.Z`.
+3. **Pin the tag in Phalanx**, in `applications/log-explorer/values-base.yaml`
+   (BTS) and `values-summit.yaml` (summit). Each environment pins its own
+   tag, so they can move one at a time. Remove any ticket-branch pin
+   (`tickets-DM-NNNNN` with `pullPolicy: Always`) before merging. When the
+   chart change is on Phalanx's `main`, `gh variable delete PHALANX_REF`.
+4. **Sync in Argo CD.** Nothing deploys this application automatically.
+   Open `log-explorer` in the environment's Argo CD
+   (`https://base-lsp.lsst.codes/argo-cd`,
+   `https://summit-lsp.lsst.codes/argo-cd`). If its *Target revision*
+   was pointed at a Phalanx branch for testing, set it back to `main`.
+   Then press *Sync*.
+5. **Check** that the admin page's *Deployment* panel shows the new tag.
+   A release that bumps `CACHE_SCHEMA_VERSION` empties the cache when it
+   first starts, and the live poller then pulls the previous night again
+   in the background. Deploy during the day, not just before a night.
+
 ## For developers / contributors
 
 The contributor guide and coding conventions live in
