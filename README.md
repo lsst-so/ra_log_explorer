@@ -653,8 +653,8 @@ instant.
 Least-recently-viewed windows are evicted to keep the cache under
 `RA_LOG_EXPLORER_MAX_CACHE_BYTES` and to keep at least 4 GiB free on the
 disk it lives on. The server checks after every fetch, and on a timer
-of its own: free space every 30 seconds, the cap at least every five
-minutes. So a long-running server, which in live mode writes a whole
+of its own: free space every 30 seconds, the cap at least once an
+hour. So a long-running server, which in live mode writes a whole
 night every night, keeps within bounds even with nobody using it.
 Nothing a job is still using is evicted, and in live mode neither are
 tonight's and last night's logs. When nothing more may go, the server

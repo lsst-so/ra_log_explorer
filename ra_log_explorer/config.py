@@ -97,12 +97,16 @@ MAX_CACHE_BYTES = _envInt("RA_LOG_EXPLORER_MAX_CACHE_BYTES", 5 * 1024 * 1024 * 1
 # can be written between two of the janitor's checks, not a whole fetch.
 MIN_FREE_BYTES = 4 * 1024 * 1024 * 1024
 # The cache janitor (see janitor.py) checks the filesystem's free space
-# every CACHE_CHECK_S, which is one statvfs, and walks the whole cache to
-# hold it under MAX_CACHE_BYTES at least every CACHE_WALK_S. The walk
-# stats every file (about a second per 250k on a laptop, and a month of
-# summit exposure slices is a million) so it is the one that is rationed.
+# every CACHE_CHECK_S and walks the whole cache to hold it under
+# MAX_CACHE_BYTES at least every CACHE_WALK_S. The check is one statvfs,
+# which ext4 answers from in-memory counters with no disk I/O, so it can
+# run often enough that MIN_FREE_BYTES covers what fetches can write
+# between two checks. The walk stats every file (about a second per 250k
+# on a laptop, and a month of summit exposure slices is a million), so it
+# runs rarely. It only has to catch growth no fetch sweeps up after
+# itself, which is the live poller's: under 1 GiB an hour on the summit.
 CACHE_CHECK_S = 30.0
-CACHE_WALK_S = 300.0
+CACHE_WALK_S = 3600.0
 # Ceiling on the memory parsed views (exposures, nights, ranges) hold in
 # the serving process; past it the least recently used are unloaded (see
 # ``server.ServerContext``). The SFM half of a summit night is ~1 GiB

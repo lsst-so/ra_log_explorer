@@ -515,17 +515,22 @@ Details:
   `janitor.CacheJanitor` thread `server.serve` starts. That thread
   checks free space every `config.CACHE_CHECK_S` (30 s), and sweeps
   whenever free space is short of the floor and at least every
-  `config.CACHE_WALK_S` (300 s) to hold the cap. Its first check runs
+  `config.CACHE_WALK_S` (an hour) to hold the cap. Its first check runs
   at startup, so a volume a previous run left full is cleared before
   anything else tries to write. Without the timer, a live-mode
   deployment nobody is using would grow by a whole night each night
   with no pass ever running, until the volume was full.
 - **The walk is what's rationed.** Checking free space is one `statvfs`
-  (~1.5 µs). Sizing the cache stats every file (about a second per
-  250k files on a laptop, and a month of summit exposure slices is
-  around a million). So a timed pass skips the walk entirely when the
-  whole filesystem holds no more than the cap, because the cache inside
-  it can't hold more either. A sweep that leaves free space short
+  (~1.5 µs), which ext4 answers from in-memory counters without
+  touching the disk. Sizing the cache stats every file (about a second
+  per 250k files on a laptop, and a month of summit exposure slices is
+  around a million). An hour between walks is ample because the timed
+  walk only has to catch growth no fetch sweeps up after itself, which
+  is the live poller's: under 1 GiB an hour on the summit. Faster
+  growth (several fetches at once) is what the floor is for, and the
+  30 s check catches that. A timed pass also skips the walk entirely
+  when the whole filesystem holds no more than the cap, because the
+  cache inside it can't hold more either. A sweep that leaves free space short
   means everything left is in use. The janitor then waits for the next
   walk interval rather than walking every check, unless free space
   recovers and runs short again first.
