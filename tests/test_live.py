@@ -7,6 +7,7 @@ import functools
 import json
 import logging
 import shutil
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -2755,3 +2756,79 @@ def test_a_sweep_leaves_last_night_but_not_the_night_before(
     server.sweepCache(ctx)
     assert nights[20260710].exists()
     assert not nights[20260709].exists()
+
+
+def test_a_slice_of_a_night_deleted_under_it_fails_rather_than_coming_up_short(
+    tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Eviction can take an old night while an exposure is being sliced out
+    of it, and the slicer works from the sidecar it already read, which
+    still lists every pod. Skipping the pods whose files had gone would
+    write the slice as complete with pods missing, and every later
+    request would take it as an exact hit. Failing falls back to a fetch."""
+    nightDir = _makeNightDir(tmpCacheRoot, watermark=_t(30), podTimes={"pod-a": [_t(7)], "pod-b": [_t(8)]})
+    (nightDir / fetch.PODS_DIR_NAME / "pod-b.jsonl").unlink()
+    spec = _sliceSpec(_t(5), _t(10))
+    with pytest.raises(fetch.FetchError, match="deleted mid-slice"):
+        fetch.materializeNightSlice(nightDir, spec)
+    sliceDir = windowCachePath(spec.cluster, spec.namespace, spec.fromIso, spec.toIso)
+    assert (sliceDir / fetch.PARTIAL_FLAG).exists()
+    assert not (sliceDir / fetch.META_NAME).exists()
+
+    calls: list[str] = []
+
+    def fakeRunLogcli(_spec: FetchSpec, extraArgs: list[str], **_kw: Any) -> bytes:
+        calls.append(extraArgs[0])
+        return b""
+
+    monkeypatch.setattr(fetch, "_run_logcli", fakeRunLogcli)
+    _, meta = fetch.fetchAll(spec)
+    assert meta["cacheReuse"] == "none"
+    assert calls
+
+
+def test_a_slice_is_stamped_as_viewed_when_handed_back(tmpCacheRoot: Path) -> None:
+    """Unstamped, the slice would count as never used, the first thing a
+    concurrent eviction pass takes, before its job has claimed it."""
+    _makeNightDir(tmpCacheRoot, watermark=_t(30), podTimes={"pod-a": [_t(7)]})
+    sliceDir, meta = fetch.fetchAll(_sliceSpec(_t(5), _t(10)))
+    assert meta["cacheReuse"] == "night-slice"
+    assert fetch.getCacheLastViewed(sliceDir) is not None
+
+
+def test_an_orphan_is_finalised_under_its_window_lock(
+    manager: live.LiveNightManager, tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No pin covers an orphan, and between finalisation writing
+    ``_meta.json`` and the finalised sidecar it is an eviction candidate.
+    Evicted then, the sidecar written next would land in a gutted dir and
+    vouch for files that are gone. Holding the lock makes eviction pass
+    it over."""
+    dayObs = 20260705
+    nightDir = _makeNightDir(
+        tmpCacheRoot,
+        dayObs=dayObs,
+        watermark=dayObsStartUtc(dayObs) + dt.timedelta(hours=1),
+        podTimes={"pod-a": [dayObsStartUtc(dayObs)]},
+    )
+    manager._orphanDirs = [nightDir]
+    heldElsewhere: list[bool] = []
+
+    def finalise(night: Any) -> None:
+        free: list[bool] = []
+
+        def probe() -> None:
+            lock = fetch.windowWriteLock(nightDir)
+            got = lock.acquire(blocking=False)
+            if got:
+                lock.release()
+            free.append(got)
+
+        prober = threading.Thread(target=probe)
+        prober.start()
+        prober.join(10)
+        heldElsewhere.append(not free[0])
+
+    monkeypatch.setattr(manager, "_finaliseNight", finalise)
+    manager._finaliseOneOrphan()
+    assert heldElsewhere == [True]

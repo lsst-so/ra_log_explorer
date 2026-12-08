@@ -90,11 +90,12 @@ DEFAULT_WINDOW_AFTER_S = _envFloat("RA_LOG_EXPLORER_WINDOW_AFTER_S", 5 * 60.0)
 MAX_CACHE_BYTES = _envInt("RA_LOG_EXPLORER_MAX_CACHE_BYTES", 5 * 1024 * 1024 * 1024)
 # Free space eviction keeps on the cache's filesystem, whatever the cap
 # says. Measured with statvfs rather than derived from the volume size,
-# so it sees what a percentage of the volume can't: ext4's blocks
-# reserved for root (5% by default, and the app isn't root), the
-# filesystem's own metadata, and whatever fetches are writing right now.
-# A whole summit night lands at up to ~9 GiB, so this has to cover what
-# can be written between two of the janitor's checks, not a whole fetch.
+# so it sees what a percentage of the volume can't: the filesystem's own
+# metadata, any blocks it reserves for root (the app isn't root), and
+# whatever fetches are writing right now. A whole summit night lands at
+# up to ~9 GiB, so this has to cover what can be written between two of
+# the janitor's checks, not a whole fetch. A pass the floor sets off
+# frees up to twice it, so a long fetch doesn't set off one every check.
 MIN_FREE_BYTES = 4 * 1024 * 1024 * 1024
 # The cache janitor (see janitor.py) checks the filesystem's free space
 # every CACHE_CHECK_S and walks the whole cache to hold it under
@@ -104,9 +105,17 @@ MIN_FREE_BYTES = 4 * 1024 * 1024 * 1024
 # between two checks. The walk stats every file (about a second per 250k
 # on a laptop, and a month of summit exposure slices is a million), so it
 # runs rarely. It only has to catch growth no fetch sweeps up after
-# itself, which is the live poller's: under 1 GiB an hour on the summit.
+# itself, which is the live poller's: under 1 GiB an hour on the summit,
+# plus bursts (re-pulling last night, catching up after a restart) that
+# the floor is there for.
 CACHE_CHECK_S = 30.0
 CACHE_WALK_S = 3600.0
+# How soon the janitor tries again after a pass left free space under the
+# floor because everything left was in use. Not every check, which would
+# walk the cache twice a minute and free nothing; not the walk interval
+# either, an hour in which a night ending or a job finishing can make
+# gigabytes evictable while fetches run the volume dry.
+CACHE_FLOOR_RETRY_S = 300.0
 # Ceiling on the memory parsed views (exposures, nights, ranges) hold in
 # the serving process; past it the least recently used are unloaded (see
 # ``server.ServerContext``). The SFM half of a summit night is ~1 GiB

@@ -1706,19 +1706,21 @@ def _threeWindows(root: Path) -> tuple[Path, Path, Path]:
     )
 
 
-def test_evictToFit_frees_the_volume_to_its_floor_even_under_the_cap(
+def test_evictToFit_frees_twice_the_floor_even_under_the_cap(
     tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The cap is a share of the volume, sized before anything was written
-    to it. What the volume can still take is a different number — ext4
-    keeps blocks for root, its metadata takes more, and fetches in flight
-    are writing — and it is the one that decides whether the next write
-    fails. Short of the floor, the oldest go until it is met."""
+    to it. What the volume can still take is a different number (the
+    filesystem's metadata, fetches in flight) and it is the one that
+    decides whether the next write fails. Short of the floor, the oldest
+    go until twice it is free: stopping at the floor itself would let the
+    next minute of a long fetch's writes set off another full walk."""
     a, b, c = _threeWindows(tmpCacheRoot)
     monkeypatch.setattr(
         fetch, "diskUsage", lambda _root: (0, 1000 + 2000 * sum(not w.exists() for w in (a, b, c)))
     )
-    removed, _ = fetch.evictToFit(maxBytes=1 << 30, minFreeBytes=4000)
+    removed, _ = fetch.evictToFit(maxBytes=1 << 30, minFreeBytes=2000)
+    # 3000 free after the first would meet the floor; 4000 needs the second.
     assert removed == [a, b]
     assert c.exists()
 
@@ -1797,6 +1799,168 @@ def test_evictToFit_says_so_when_nothing_more_may_go(
     assert removed == [a]
     assert "Cache: evicted 1 window(s)" in caplog.text
     assert "nothing left may be evicted" in caplog.text
+
+
+def test_evictToFit_asks_again_whether_a_window_is_in_use(tmpCacheRoot: Path) -> None:
+    """A pass walks the whole cache before it removes anything (seconds at
+    summit scale), and a job can take a window up meanwhile: a fetch
+    handing it back as a cache hit, a rebuild queued on it. Asked only
+    once, up front, the exemptions would miss it."""
+    a, b, c = _threeWindows(tmpCacheRoot)
+    asked: list[int] = []
+
+    def inUse() -> list[Path]:
+        asked.append(1)
+        return [] if len(asked) == 1 else [a]
+
+    removed, _ = fetch.evictToFit(maxBytes=5000, exempt=inUse)
+    assert a.exists()
+    assert removed == [b]
+
+
+def test_evictToFit_keeps_a_window_used_since_the_walk_ordered_it(
+    tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A view landing between the walk and the removal (an exposure sliced
+    out of an old night, a cache hit) stamps the window. The stamp is
+    read again under the window's lock, just before it would go."""
+    a, b, c = _threeWindows(tmpCacheRoot)
+    realLock = fetch._lockForEviction
+
+    def viewedJustThen(d: Path) -> Any:
+        if d == a:
+            fetch.markCacheViewed(a)
+        return realLock(d)
+
+    monkeypatch.setattr(fetch, "_lockForEviction", viewedJustThen)
+    removed, _ = fetch.evictToFit(maxBytes=5000)
+    assert a.exists()
+    assert removed == [b]
+
+
+def _plantPartialWindow(root: Path, hour: int) -> Path:
+    """A window a fetch left ``.partial``: pod bytes on disk, no ``_meta.json``."""
+    d = fetch.ensureWindowCacheDir(
+        "yagan", "rapid-analysis", f"2026-05-20T{hour:02d}:00:00Z", f"2026-05-20T{hour:02d}:05:00Z"
+    )
+    (d / "pods").mkdir()
+    (d / "pods" / "p.jsonl").write_bytes(b"x" * 2000)
+    (d / fetch.PARTIAL_FLAG).write_text("")
+    return d
+
+
+def test_evictToFit_reclaims_a_dead_fetchs_window_first(tmpCacheRoot: Path) -> None:
+    """A fetch killed part-way (an OOM kill, a deploy), or one whose meta
+    write hit a full disk, leaves a ``.partial`` window with no
+    ``_meta.json``. For a whole night that is gigabytes nothing else
+    would ever reclaim, and it is as good as never used. One a fetch is
+    still writing holds the window's lock, and stays."""
+    a, b, c = _threeWindows(tmpCacheRoot)
+    dead = _plantPartialWindow(tmpCacheRoot, 11)
+    writing = _plantPartialWindow(tmpCacheRoot, 12)
+    with _writtenByAnotherThread(writing):
+        removed, _ = fetch.evictToFit(maxBytes=7500)
+    assert removed == [dead, a]
+    assert writing.exists() and b.exists() and c.exists()
+
+
+def test_evictToFit_finishes_a_delete_something_wrote_into(
+    tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A view stamping ``_last_viewed.txt`` while the window is being
+    deleted makes rmtree fail with ENOTEMPTY on its way out, after the
+    meta and pod files are gone. Counted as a failed eviction, the gutted
+    window would keep its loaded view, and the pass would take another
+    window to make up for it."""
+    a, b, c = _threeWindows(tmpCacheRoot)
+    realRmtree = shutil.rmtree
+    raced: list[Path] = []
+
+    def rewrittenMidDelete(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == a and not raced:
+            raced.append(a)
+            realRmtree(a / "pods")
+            (a / fetch.META_NAME).unlink()
+            raise OSError(39, "Directory not empty")  # _last_viewed.txt was written again
+        realRmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(fetch.shutil, "rmtree", rewrittenMidDelete)
+    removed, _ = fetch.evictToFit(maxBytes=5000)
+    assert removed == [a]
+    assert not a.exists() and b.exists()
+
+
+def test_cache_walks_skip_a_window_deleted_mid_walk(
+    tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Eviction runs on its own thread, and the admin page deletes too, so
+    a window can go between being listed and being looked inside. The
+    walk raising there would fail a fetch whose post-fetch sweep it was,
+    or lose the janitor's pass."""
+    a, b, c = _threeWindows(tmpCacheRoot)
+    realIterdir = Path.iterdir
+
+    def deletedMidWalk(self: Path) -> Any:
+        if self == a:
+            raise FileNotFoundError(self)
+        return realIterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", deletedMidWalk)
+    assert sorted(fetch._iterCacheDirs(tmpCacheRoot)) == [a, b, c]
+    assert (
+        fetch.findSupersetCache(
+            "yagan", "rapid-analysis", "2026-05-20T08:01:00Z", "2026-05-20T08:02:00Z", ".*aos.*"
+        )
+        is None
+    )
+
+
+def test_fetchAll_stamps_the_window_it_hands_back(
+    tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Until its caller records that it is using the window, a concurrent
+    eviction pass has only the stamp to go on, and an unstamped window
+    counts as never used: the first to go. The CLI's eager fetch never
+    records it at all."""
+
+    def fakeFetchOne(_spec: FetchSpec, pod: str, outPath: Path) -> fetch._PodFetch:
+        outPath.write_bytes(b"{}\n")
+        return fetch._PodFetch(pod=pod, nbytes=3, lines=1, expected=1, complete=True, reason="")
+
+    monkeypatch.setattr(fetch, "listPods", lambda _spec: ["aos-0"])
+    monkeypatch.setattr(fetch, "_fetchOnePod", fakeFetchOne)
+    monkeypatch.setattr(fetch, "_fetchOnePodEvents", lambda _spec, _pod, _outPath: 0)
+    fresh, meta = fetch.fetchAll(_stubSpec())
+    assert meta["cacheReuse"] == "none"
+    assert fetch.getCacheLastViewed(fresh) is not None
+    (fresh / fetch.LAST_VIEWED_NAME).unlink()
+    exact, meta = fetch.fetchAll(_stubSpec())
+    assert (exact, meta["cacheReuse"]) == (fresh, "exact")
+    assert fetch.getCacheLastViewed(exact) is not None
+
+
+def test_fetchAll_stamps_a_superset_it_hands_back(tmpCacheRoot: Path) -> None:
+    wide = _plantWindowWithBody(
+        tmpCacheRoot,
+        "yagan",
+        "rapid-analysis",
+        "2026-05-20T08:00:00Z",
+        "2026-05-20T09:00:00Z",
+        bodyBytes=10,
+        lastViewed=None,
+    )
+    out, meta = fetch.fetchAll(
+        FetchSpec(
+            lokiAddr="x",
+            username="u",
+            cluster="yagan",
+            namespace="rapid-analysis",
+            fromIso="2026-05-20T08:30:00Z",
+            toIso="2026-05-20T08:35:00Z",
+        )
+    )
+    assert (out, meta["cacheReuse"]) == (wide, "superset")
+    assert fetch.getCacheLastViewed(wide) is not None
 
 
 # ----- ensureCacheSchemaCurrent (whole-cache flush on schema bump) ---------

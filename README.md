@@ -656,9 +656,12 @@ disk it lives on. The server checks after every fetch, and on a timer
 of its own: free space every 30 seconds, the cap at least once an
 hour. So a long-running server, which in live mode writes a whole
 night every night, keeps within bounds even with nobody using it.
-Nothing a job is still using is evicted, and in live mode neither are
-tonight's and last night's logs. When nothing more may go, the server
-log says so (`Cache: … nothing left may be evicted`).
+Windows that jobs are using or being written into are left alone, and in
+live mode so are tonight's and last night's logs. In the rare case an
+exposure is being sliced from a night as that night is evicted, the
+slice falls back to fetching from Loki rather than coming up short. When
+nothing more may go, the server log says so (`Cache: … nothing left may
+be evicted`).
 
 The cache layout, reuse rules, and `.partial` flag are described in
 [architecture/caching.md](architecture/caching.md).

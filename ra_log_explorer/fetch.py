@@ -1145,6 +1145,12 @@ def _sliceNightInto(
             continue
         src = nightDir / PODS_DIR_NAME / f"{pod}.jsonl"
         if not src.exists():
+            if int(record.get("bytes") or 0) > 0:
+                # The sidecar says this pod has lines: the night is being
+                # deleted under us (evicted, say). Skipping it would write
+                # a short slice as complete, and every later request would
+                # take it as an exact hit.
+                raise FetchError(f"{src} is gone; {nightDir} was deleted mid-slice")
             continue
         nbytes, lines = _sliceFileByTime(
             src, podsDir / f"{pod}.jsonl", fromT, toT, int(record.get("bytes") or 0)
@@ -1397,6 +1403,7 @@ def _tryNightSlice(spec: FetchSpec) -> tuple[Path, dict] | None:
             if meta and meta.get("fetchSchemaVersion") == CACHE_SCHEMA_VERSION:
                 meta["fromCache"] = True
                 meta["cacheReuse"] = "exact"
+                markCacheViewed(target)
                 return target, meta
         if target.resolve() == nightDir.resolve():
             # The request *is* the night's own window, and the night dir
@@ -1408,10 +1415,12 @@ def _tryNightSlice(spec: FetchSpec) -> tuple[Path, dict] | None:
             # --live-day-obs staging mode parks permanently.
             return nightDir, liveNightMeta(sidecar, sliceSpec)
         try:
-            return materializeNightSlice(nightDir, sliceSpec)
+            sliced = materializeNightSlice(nightDir, sliceSpec)
         except Exception as e:  # noqa: BLE001 — slice is an optimisation
             log.warning("night-slice from %s failed (%s); falling back to a fetch", nightDir, e)
             return None
+        markCacheViewed(target)
+        return sliced
 
 
 def findSupersetCache(
@@ -1449,11 +1458,10 @@ def findSupersetCache(
         # requests near-instantly.
         windowDirs = [d for d in base.iterdir() if d.is_dir() and not (d / LIVE_SIDECAR_NAME).exists()]
     else:
-        for d in base.iterdir():
-            if not d.is_dir():
-                continue
-            for inner in d.iterdir():
-                if inner.is_dir() and inner.name.startswith("pods="):
+        for d in _subdirs(base):
+            # _subdirs: a window evicted on another thread mid-walk is skipped, not raised on.
+            for inner in _subdirs(d):
+                if inner.name.startswith("pods="):
                     windowDirs.append(inner)
     for window in windowDirs:
         metaP = window / META_NAME
@@ -1501,6 +1509,11 @@ def fetchAll(
     slicing blocks until they're done, and then takes their result as an
     ordinary cache hit rather than writing the same files underneath
     them. The wait is the price of the fetch it would have duplicated.
+
+    The window returned is stamped as viewed before it is handed back
+    (under its write lock, except a superset's), so an eviction pass
+    running meanwhile keeps it: the caller has not yet had a chance to
+    say it is using it.
     """
     requestedDir = windowCachePath(spec.cluster, spec.namespace, spec.fromIso, spec.toIso, spec.podRegex)
     with windowWriteLock(requestedDir):
@@ -1546,6 +1559,7 @@ def _fetchAllLocked(
             if meta is not None and meta.get("fetchSchemaVersion") == CACHE_SCHEMA_VERSION:
                 meta["fromCache"] = True
                 meta["cacheReuse"] = "exact"
+                markCacheViewed(requestedDir)
                 return requestedDir, meta
     # A live-built night dir serves contained windows by slicing —
     # near-instant, no Loki round trip. Deliberately *outside* the
@@ -1564,9 +1578,12 @@ def _fetchAllLocked(
         # though their on-disk contents differ.
         superset = findSupersetCache(spec.cluster, spec.namespace, spec.fromIso, spec.toIso, spec.podRegex)
         if superset is not None:
+            # Stamped before the meta is read, so an eviction pass that
+            # reaches it from here on keeps it (see evictToFit).
             # findSupersetCache already parsed this meta, but it can be
             # deleted or rewritten between then and here; an unreadable
             # one just means "no superset after all", not a 500.
+            markCacheViewed(superset)
             try:
                 meta = loadCacheMeta(superset)
             except (OSError, json.JSONDecodeError, FileNotFoundError):
@@ -1707,6 +1724,7 @@ def _fetchAllLocked(
     }
     metaPath.write_text(json.dumps(meta, indent=2))
     partialPath.unlink(missing_ok=True)
+    markCacheViewed(requestedDir)
     return requestedDir, meta
 
 
@@ -1949,29 +1967,43 @@ def getCacheLastViewed(cacheDir: Path) -> dt.datetime | None:
 
 
 def _iterCacheDirs(root: Path) -> list[Path]:
-    """Walk the cache root and return every dir that contains a valid
-    ``_meta.json``. Includes both top-level exposure caches and nested
-    night ``pods=…`` subdirs.
+    """Every cache dir under ``root`` that eviction may consider.
+
+    Top-level windows and the night ``pods=…`` dirs nested in them, each
+    holding a ``_meta.json`` or a ``.partial`` flag. A fetch still
+    writing a ``.partial`` window holds its write lock, which eviction
+    checks, so any other is a dead fetch's (killed, or failed writing its
+    meta to a full disk) and nothing else would ever reclaim it. A night
+    the live poller hasn't finalised (sidecar, no meta) is not a
+    candidate. Dirs deleted while this walks are skipped.
     """
+
+    def isCache(d: Path) -> bool:
+        if (d / META_NAME).exists():
+            return True
+        return (d / PARTIAL_FLAG).exists() and not (d / LIVE_SIDECAR_NAME).exists()
+
     out: list[Path] = []
     if not root.exists():
         return out
-    for cluster in root.iterdir():
-        if not cluster.is_dir():
-            continue
-        for ns in cluster.iterdir():
-            if not ns.is_dir():
-                continue
-            for window in ns.iterdir():
-                if not window.is_dir():
-                    continue
-                if (window / META_NAME).exists():
+    for cluster in _subdirs(root):
+        for ns in _subdirs(cluster):
+            for window in _subdirs(ns):
+                if isCache(window):
                     out.append(window)
                 # Night-mode nests one level deeper under pods=<slug>/.
-                for inner in window.iterdir():
-                    if inner.is_dir() and inner.name.startswith("pods=") and (inner / META_NAME).exists():
+                for inner in _subdirs(window):
+                    if inner.name.startswith("pods=") and isCache(inner):
                         out.append(inner)
     return out
+
+
+def _subdirs(d: Path) -> list[Path]:
+    """``d``'s subdirectories, or none if ``d`` was deleted from under the caller."""
+    try:
+        return [p for p in d.iterdir() if p.is_dir()]
+    except OSError:
+        return []
 
 
 def dropLiveSidecarsUnder(target: Path) -> None:
@@ -2004,70 +2036,74 @@ def dropLiveSidecarsUnder(target: Path) -> None:
 _evictLock = threading.Lock()
 
 
-def evictToFit(maxBytes: int, exempt: Iterable[Path] = (), minFreeBytes: int = 0) -> tuple[list[Path], int]:
-    """Evict the least-recently-viewed cache windows until the on-disk
-    total is at or below ``maxBytes`` and the filesystem holding the
-    cache has at least ``minFreeBytes`` free.
+def evictToFit(
+    maxBytes: int,
+    exempt: Iterable[Path] | Callable[[], Iterable[Path]] = (),
+    minFreeBytes: int = 0,
+) -> tuple[list[Path], int]:
+    """Evict the least-recently-used cache windows until the on-disk total
+    is at or below ``maxBytes`` and the filesystem holding the cache has
+    at least ``minFreeBytes`` free.
 
-    Caches in ``exempt`` are never removed — the cache just fetched, the
-    windows jobs are still reading, the nights the live poller keeps.
-    Nor is any window holding one: a night-mode cache is nested in its
-    night's window dir, and removing that removes it too. A window
-    something is writing into right now (whatever holds its
-    :func:`windowWriteLock`, or the lock of a cache nested in it) is
+    Short of the floor, a pass frees up to twice it. Stopping at the floor
+    itself would let the next minute of a long fetch's writes trigger
+    another full walk, and another, for as long as the fetch ran.
+
+    Caches in ``exempt`` are never removed, nor is any window holding one:
+    a night-mode cache is nested in its night's window dir, and removing
+    that removes it too. ``exempt`` may be a callable, asked again for each
+    window just before it goes, since a pass walks the whole cache first
+    (seconds, at summit scale) and a window can come into use meanwhile.
+    For the same reason a window used since the walk ordered it is kept,
+    and so is one something is writing into right now (whatever holds its
+    :func:`windowWriteLock`, or the lock of a cache nested in it), which is
     passed over rather than waited for.
 
-    Caches without a ``_last_viewed.txt`` sidecar are treated as
-    oldest — they've never been opened, so they're the safest to drop.
-    A window is as recently viewed as the latest of itself and the
-    night caches nested in it, since removing it removes them; a nested
-    cache keeps its own recency and can go while its window stays. At
-    equal recency the nested cache goes first.
+    Caches without a ``_last_viewed.txt`` sidecar are treated as oldest,
+    and so is a dead fetch's ``.partial`` window. A window is as recently
+    used as the latest of itself and the night caches nested in it, since
+    removing it removes them; a nested cache keeps its own recency and can
+    go while its window stays. At equal recency the nested cache goes
+    first.
 
     Returns the directories that were removed and the cache's total
     size afterwards, so a caller that wants the total needn't walk the
     tree a second time.
     """
     root = cache_root()
-    exemptR = {p.resolve() for p in exempt}
+
+    def exemptNow() -> set[Path]:
+        return {p.resolve() for p in (exempt() if callable(exempt) else exempt)}
+
+    def isExempt(d: Path, keep: set[Path]) -> bool:
+        dR = d.resolve()
+        return any(e.is_relative_to(dR) for e in keep)
+
     with _evictLock:
         total, sizes = cacheSizes(root)
+        freeTarget = minFreeBytes
+        if minFreeBytes > 0 and diskUsage(root)[1] < minFreeBytes:
+            freeTarget = 2 * minFreeBytes
 
         def short() -> bool:
-            return total > maxBytes or (minFreeBytes > 0 and diskUsage(root)[1] < minFreeBytes)
+            return total > maxBytes or (freeTarget > 0 and diskUsage(root)[1] < freeTarget)
 
         if not short():
             return [], total
-        # Sort by (last-viewed ASC, nested before its window, dir name) so
-        # untouched caches go first and ties are broken stably. Untouched
-        # caches get an epoch-zero sentinel so they precede everything. A
-        # nested cache goes before its window on a tie because removing it
-        # alone may be enough, where removing the window takes both.
-        epoch = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
-        candidates: list[tuple[dt.datetime, bool, Path]] = []
-        for d in _iterCacheDirs(root):
-            dR = d.resolve()
-            if any(e.is_relative_to(dR) for e in exemptR):
-                continue
-            lv = getCacheLastViewed(d) or epoch
-            isWindow = not d.name.startswith("pods=")
-            if isWindow:
-                # Evicting a window takes the night caches nested in it, so it
-                # is as recent as the most recent of them. Read here rather
-                # than stamped on the window at each view: that would cost a
-                # write per view, and the window's own stamp is the one the
-                # admin table shows.
-                try:
-                    for inner in d.iterdir():
-                        if inner.is_dir() and inner.name.startswith("pods="):
-                            lv = max(lv, getCacheLastViewed(inner) or epoch)
-                except OSError:
-                    pass  # deleted since it was listed (an admin delete); its own stamp will do
-            candidates.append((lv, isWindow, d))
+        # Sort by (recency ASC, nested before its window, dir name) so
+        # untouched caches go first and ties are broken stably. A nested
+        # cache goes before its window on a tie because removing it alone
+        # may be enough, where removing the window takes both.
+        keep = exemptNow()
+        candidates = [
+            (_evictionRecency(d), not d.name.startswith("pods="), d)
+            for d in _iterCacheDirs(root)
+            if not isExempt(d, keep)
+        ]
         candidates.sort(key=lambda x: (x[0], x[1], x[2].name))
         removed: list[Path] = []
         freed = 0
-        for _, _, d in candidates:
+        for recency, _, d in candidates:
             if not short():
                 break
             if not d.exists():
@@ -2077,18 +2113,14 @@ def evictToFit(maxBytes: int, exempt: Iterable[Path] = (), minFreeBytes: int = 0
                 continue
             sz = sizes.get(d, 0)
             try:
-                # Sidecar first: a finalised live night is an ordinary evictable
-                # window, but if its rmtree fails part-way the surviving sidecar
-                # would vouch for files that are gone — and every slice taken
-                # from it would be short while claiming to be complete.
-                dropLiveSidecarsUnder(d)
-                try:
-                    shutil.rmtree(d)
-                except OSError:
+                if isExempt(d, exemptNow()) or _evictionRecency(d) > recency:
                     continue
+                gone = _removeCacheTree(d)
             finally:
                 for lock in held:
                     lock.release()
+            if not gone:
+                continue
             removed.append(d)
             total -= sz
             freed += sz
@@ -2123,6 +2155,52 @@ def evictToFit(maxBytes: int, exempt: Iterable[Path] = (), minFreeBytes: int = 0
                 humanBytes(minFreeBytes).strip(),
             )
         return removed, total
+
+
+def _evictionRecency(d: Path) -> dt.datetime:
+    """When cache dir ``d`` was last used, as eviction orders it.
+
+    Never used (no ``_last_viewed.txt``), or a ``.partial`` window, counts
+    as the epoch. A window counts as recent as the latest of itself and
+    the night caches nested in it. That is read here rather than stamped
+    on the window at each view: a stamp would cost a write per view, and
+    the window's own stamp is the one the admin table shows.
+    """
+    epoch = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+    if (d / PARTIAL_FLAG).exists():
+        return epoch
+    recency = getCacheLastViewed(d) or epoch
+    if not d.name.startswith("pods="):
+        for inner in _subdirs(d):
+            if inner.name.startswith("pods="):
+                recency = max(recency, getCacheLastViewed(inner) or epoch)
+    return recency
+
+
+def _removeCacheTree(d: Path) -> bool:
+    """Delete one cache dir; returns whether it is gone as a cache.
+
+    Sidecar first: a finalised live night is an ordinary evictable window,
+    but if its rmtree fails part-way the surviving sidecar would vouch for
+    files that are gone, and every slice taken from it would be short
+    while claiming to be complete. An rmtree also fails when another
+    thread writes into the dir as it goes (a view stamping
+    ``_last_viewed.txt``), so a second pass takes whatever the first left.
+    Once ``_meta.json`` and any ``.partial`` are gone, the dir no longer
+    passes for a cache and counts as removed even if a stray file
+    survives: its loaded views have to go with it.
+    """
+    dropLiveSidecarsUnder(d)
+    try:
+        shutil.rmtree(d)
+        return True
+    except OSError:
+        pass
+    try:
+        shutil.rmtree(d, ignore_errors=True)
+    except OSError:
+        pass
+    return not d.exists() or not ((d / META_NAME).exists() or (d / PARTIAL_FLAG).exists())
 
 
 def _lockForEviction(d: Path) -> list[threading.RLock] | None:

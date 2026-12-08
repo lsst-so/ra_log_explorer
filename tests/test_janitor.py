@@ -77,15 +77,17 @@ def test_short_of_the_floor_it_sweeps_at_once(tmpCacheRoot: Path, monkeypatch: p
     assert volume.sweeps == 2
 
 
-def test_a_floor_it_cannot_meet_waits_for_the_walk_interval(
+def test_a_floor_it_cannot_meet_is_retried_every_few_minutes(
     tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When a sweep leaves the volume short, everything left is in use.
-    Sweeping again each check would walk the cache twice a minute and
-    free nothing; it tries again at the next walk, or as soon as free
-    space recovers and then runs short again."""
+    """When a sweep leaves the volume short, everything left was in use at
+    that moment. Sweeping again each check would walk the cache twice a
+    minute for nothing. Waiting the walk interval (an hour) would let a
+    night ending or a job finishing make gigabytes evictable while fetches
+    ran the volume dry. So it tries again after the retry interval, or as
+    soon as free space recovers and then runs short again."""
     volume = _Volume(monkeypatch, used=CAP + 1, free=FLOOR - 1)
-    jan = _janitor(volume)
+    jan = janitor.CacheJanitor(sweep=volume.sweep, checkS=30.0, walkS=3600.0, retryS=300.0)
     assert jan.check(now=0.0) is True
     assert [jan.check(now=t) for t in (30.0, 60.0, 270.0)] == [False, False, False]
     assert jan.check(now=300.0) is True
@@ -96,11 +98,26 @@ def test_a_floor_it_cannot_meet_waits_for_the_walk_interval(
     assert volume.sweeps == 3
 
 
-def test_the_thread_checks_at_once_and_survives_a_failed_pass(
-    tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(janitor, "diskUsage", lambda _root: (CAP + 1, 1000))
-    monkeypatch.setattr(janitor, "MAX_CACHE_BYTES", CAP)
+def test_the_thread_checks_at_once(tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first check runs when the thread starts, not one interval later:
+    a volume a previous run left full has to be cleared first."""
+    volume = _Volume(monkeypatch, used=CAP + 1, free=1000)
+    swept = threading.Event()
+
+    def sweep() -> None:
+        volume.sweep()
+        swept.set()
+
+    jan = janitor.CacheJanitor(sweep=sweep, checkS=3600.0, walkS=3600.0)
+    jan.start()
+    try:
+        assert swept.wait(10), "no sweep until a whole check interval had passed"
+    finally:
+        jan.stop()
+
+
+def test_the_thread_survives_a_failed_pass(tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _Volume(monkeypatch, used=CAP + 1, free=1000)
     calls: list[int] = []
     secondPass = threading.Event()
 

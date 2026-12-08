@@ -473,7 +473,13 @@ class LiveNightManager:
             if not isinstance(dayObs, int):
                 continue
             try:
-                self._finaliseNight(_Night(dayObs=dayObs, dir=window, sidecar=sidecar))
+                # Under the window's write lock: an orphan is no night the
+                # poller pins, and between finalisation writing _meta.json
+                # and the finalised sidecar it is an eviction candidate.
+                # Evicted there, the sidecar written next would land in a
+                # gutted dir and vouch for files that are gone.
+                with windowWriteLock(window):
+                    self._finaliseNight(_Night(dayObs=dayObs, dir=window, sidecar=sidecar))
                 self._orphanError = None
             except Exception as e:  # noqa: BLE001 — never break the tick over an old night
                 self._orphanError = f"could not finalise {window.name}: {e}"

@@ -2418,6 +2418,69 @@ def test_serve_starts_the_cache_janitor(
     assert swept == [ctx]
 
 
+def _plantAosNight(root: Path) -> Path:
+    cacheDir = root / "yagan" / "rapid-analysis" / "win" / "pods=__aos__"
+    (cacheDir / "pods").mkdir(parents=True)
+    (cacheDir / "_meta.json").write_text(
+        json.dumps(
+            {
+                "spec": {
+                    "fromIso": "2026-07-11T12:00:00Z",
+                    "toIso": "2026-07-12T12:00:00Z",
+                    "podRegex": ".*aos.*",
+                },
+                "fetched_at": "2026-07-12T06:00:00+00:00",
+                "pod_count": 0,
+            }
+        )
+    )
+    return cacheDir
+
+
+def test_a_rebuild_stamps_its_window_before_the_job_claims_it(
+    siteCatalog: FakeSiteCatalog, tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between finding the window and the job recording it as
+    ``rebuildFrom``, nothing says the window is in use. The stamp does:
+    an eviction pass reads it again just before removing anything."""
+    cacheDir = _plantAosNight(tmpCacheRoot)
+    ctx = _ctxWithSites(siteCatalog)
+    stampedAtCreation: list[dt.datetime | None] = []
+    realCreate = ctx.jobs.createNightJob
+
+    def create(*args: Any, **kwargs: Any) -> FetchJob:
+        stampedAtCreation.append(fetchModule.getCacheLastViewed(cacheDir))
+        return realCreate(*args, **kwargs)
+
+    monkeypatch.setattr(ctx.jobs, "createNightJob", create)
+    monkeypatch.setattr(ctx.jobs, "startJob", lambda job, onComplete: job)
+    job = server._startNightRebuild(ctx, 20260711)
+    assert job is not None and job.rebuildFrom == cacheDir
+    assert stampedAtCreation[0] is not None
+
+
+def test_listing_and_rebuild_lookups_skip_a_window_deleted_mid_walk(
+    tmpCacheRoot: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Eviction runs on its own thread, so a window can go between being
+    listed and being looked inside. The admin listing and the rebuild
+    lookups walk the same tree, and must skip it rather than answer 500."""
+    cacheDir = _plantAosNight(tmpCacheRoot)
+    gone = tmpCacheRoot / "yagan" / "rapid-analysis" / "gone"
+    gone.mkdir()
+    realIterdir = Path.iterdir
+
+    def deletedMidWalk(self: Path) -> Any:
+        if self == gone:
+            raise FileNotFoundError(self)
+        return realIterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", deletedMidWalk)
+    assert [d for d, _ in server._iterCompletedCaches(nightMode=True)] == [cacheDir]
+    rows = server._listCacheWindows(fetchModule.cacheSizes(tmpCacheRoot)[1])
+    assert [r["relPath"] for r in rows] == ["win/pods=__aos__"]
+
+
 # ----- superseded "night so far" windows ------------------------------------
 
 

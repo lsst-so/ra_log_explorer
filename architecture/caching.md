@@ -471,7 +471,11 @@ window dir, so evicting the window would take the exempt cache with it.
 - every window a job that hasn't finished is using: fetched into
   (`job.cacheDir`, set once the fetch returns, so a superset window
   being parsed counts too) or queued to rebuild from
-  (`job.rebuildFrom`);
+  (`job.rebuildFrom`). Each is also stamped as viewed before any job
+  claims it, which covers the moments before it does: `fetchAll`
+  stamps whatever window it hands back (under that window's write
+  lock, except a superset's), and the rebuild starters stamp the
+  window before creating the job;
 - the nights the live poller keeps (`LiveNightManager.pinnedDirs`):
   tonight, last night, and any older night whose re-pull is running or
   queued. Last night is finalised, so it carries a `_meta.json` and is
@@ -490,16 +494,21 @@ Details:
   [architecture.md](architecture.md#configuration).
 - `minFreeBytes` is `config.MIN_FREE_BYTES` (4 GiB), a constant rather
   than configuration. The cap is a share of the volume. It can't see
-  ext4's blocks reserved for root (5% by default; the app isn't root),
-  the filesystem's own metadata, or what fetches are writing right
-  now, and any of those can fill the volume while the cache is under
-  its cap. The floor is measured with `statvfs` (`fetch.diskUsage`,
-  the bytes an unprivileged writer can still use), so it sees all of
-  them. Locally the cache shares a disk with everything else, so the
-  floor also means a nearly full laptop disk gets the cache back.
+  the filesystem's own metadata, any blocks reserved for root (the app
+  isn't root; ext4 defaults to 5%, though ceph-csi formats RBD volumes
+  with none), or what fetches are writing right now, and any of those
+  can fill the volume while the cache is under its cap. The floor is
+  measured with `statvfs` (`fetch.diskUsage`, the bytes an unprivileged
+  writer can still use), so it sees all of them. Locally the cache
+  shares a disk with everything else, so the floor also means a nearly
+  full laptop disk gets the cache back. A pass the floor sets off frees
+  up to **twice** it: stopping at the floor itself would let the next
+  minute of a long fetch's writes set off another full walk, and
+  another, for as long as the fetch ran.
 - Order: `(last-viewed ASC, nested before its window, dir name)`.
   Caches without a `_last_viewed.txt` sidecar are treated as oldest:
-  they've never been opened, so they're the safest to drop. Removing a
+  they've never been opened, so they're the safest to drop. So is a
+  dead fetch's `.partial` window (see below). Removing a
   window removes the night caches nested in it (`pods=<slug>/`), so a
   window's recency is the latest of its own stamp and theirs. A night
   dir nobody opens directly is therefore not cold while its AOS half
@@ -527,13 +536,17 @@ Details:
   around a million). An hour between walks is ample because the timed
   walk only has to catch growth no fetch sweeps up after itself, which
   is the live poller's: under 1 GiB an hour on the summit. Faster
-  growth (several fetches at once) is what the floor is for, and the
-  30 s check catches that. A timed pass also skips the walk entirely
-  when the whole filesystem holds no more than the cap, because the
-  cache inside it can't hold more either. A sweep that leaves free space short
-  means everything left is in use. The janitor then waits for the next
-  walk interval rather than walking every check, unless free space
-  recovers and runs short again first.
+  growth (several fetches at once, the poller re-pulling last night or
+  catching up after a restart) is what the floor is for, and the 30 s
+  check catches that. A timed pass also skips the walk entirely when
+  the whole filesystem holds no more than the cap, because the cache
+  inside it can't hold more either. A sweep that leaves free space
+  short found everything left in use at that moment. The janitor
+  retries every `config.CACHE_FLOOR_RETRY_S` (5 min) rather than every
+  check, which would walk the cache twice a minute for nothing, and
+  rather than waiting the walk interval, an hour in which a night
+  ending or a job finishing can make gigabytes evictable. It retries at
+  once if free space recovers and then runs short again.
 - **One pass at a time.** A module-level lock serialises passes. Two
   concurrent passes would each size the tree and evict against their
   own total, removing up to twice the overage between them.
@@ -543,7 +556,35 @@ Details:
   without waiting. If any is held, the window is skipped for the next
   candidate. A window can carry a `_meta.json` while something writes
   into it again: a refetch over a dead fetch's window, or the poller's
-  re-pull over a night.
+  re-pull over a night. The poller finalising an orphan night (one a
+  restart left unfinalised, and which no pin covers) holds that lock
+  too, since the night becomes a candidate the moment its `_meta.json`
+  is written, before its finalised sidecar is.
+- **Checked again just before it goes.** A pass walks the whole cache
+  before removing anything, which takes seconds at summit scale, and a
+  window can come into use meanwhile. So `exempt` is a callable that
+  `evictToFit` asks again for each window under that window's lock,
+  and a window whose stamp has moved since the walk ordered it (viewed
+  in between) is kept.
+- **A night deleted under a slice fails the slice.** Slicing reads the
+  source night without its lock (the poller's re-pull can hold that
+  for minutes), so a night can still be evicted mid-slice. The slicer
+  works from the sidecar it already read, and a pod the sidecar
+  records with bytes but whose file is gone raises instead of being
+  skipped. The slice keeps its `.partial` and the request falls back to
+  a fetch, rather than a short slice being written as complete and
+  served as an exact hit from then on.
+- **A delete something wrote into is finished.** A view stamping
+  `_last_viewed.txt` during an `rmtree` makes it fail with ENOTEMPTY
+  after the meta and pod files are gone. A second pass takes what the
+  first left, and once neither `_meta.json` nor `.partial` survives the
+  window counts as removed, so its loaded views go with it.
+- **Dead fetches are reclaimed.** A window holding `.partial` and no
+  `_meta.json` is a candidate too. A fetch still writing it holds its
+  lock and is passed over, so any other is a fetch that died (killed,
+  or failed writing its meta to a full disk) and nothing else would
+  ever reclaim it. It counts as never used. A night the poller hasn't
+  finalised (sidecar, no meta) is not a candidate.
 - Loaded states over an evicted window are unloaded with it, including
   a night cache nested in it, and a job whose own window is evicted
   (or deleted from the admin page) while it is still parsing fails
@@ -559,9 +600,13 @@ Details:
   returned, so the caller's state can report the cache size without a
   second walk. At summit scale that matters: a night is ~1,100 files and
   each exposure slice several hundred.
+- Every walk of the cache tree (eviction's, the admin listing, the
+  rebuild lookups, superset search) skips a window deleted between
+  being listed and being looked inside, rather than raising.
 - **Not everything on the volume is evictable.** The total is measured
-  over the whole tree, but only directories carrying a `_meta.json` are
-  candidates. So the in-progress live night (which has none until
+  over the whole tree, but only directories carrying a `_meta.json` (or
+  a dead fetch's `.partial`) are candidates. So the in-progress live
+  night (which has none until
   finalisation), the nights the poller pins, and `exposure-times/` all
   count against the cap without ever being reclaimable. Eviction makes
   one pass and stops, so a cap set below what is pinned doesn't spin:

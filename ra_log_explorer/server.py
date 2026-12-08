@@ -77,6 +77,7 @@ from .fetch import (
     META_NAME,
     PARTIAL_FLAG,
     RANGE_NAME,
+    _subdirs,
     addExposureToCache,
     cacheSizes,
     checkLokiAccess,
@@ -1282,17 +1283,13 @@ def _iterCompletedCaches(nightMode: bool) -> Iterator[tuple[Path, dict]]:
     root = cache_root()
     if not root.exists():
         return
-    for cluster in root.iterdir():
-        if not cluster.is_dir():
-            continue
-        for ns in cluster.iterdir():
-            if not ns.is_dir():
-                continue
-            for window in ns.iterdir():
-                if not window.is_dir():
-                    continue
+    # _subdirs rather than iterdir: eviction runs on its own thread, so a
+    # window can go between being listed and being looked inside.
+    for cluster in _subdirs(root):
+        for ns in _subdirs(cluster):
+            for window in _subdirs(ns):
                 if nightMode:
-                    candidates = [d for d in window.iterdir() if d.is_dir() and d.name.startswith("pods=")]
+                    candidates = [d for d in _subdirs(window) if d.name.startswith("pods=")]
                 else:
                     candidates = [window]
                 for candidate in candidates:
@@ -1329,14 +1326,14 @@ def _listCacheWindows(sizes: dict[Path, int]) -> list[dict]:
     rows: list[dict] = []
     if not root.exists():
         return rows
-    for cluster in sorted(p for p in root.iterdir() if p.is_dir()):
-        for ns in sorted(p for p in cluster.iterdir() if p.is_dir()):
-            for window in sorted(p for p in ns.iterdir() if p.is_dir()):
+    for cluster in sorted(_subdirs(root)):
+        for ns in sorted(_subdirs(cluster)):
+            for window in sorted(_subdirs(ns)):
                 _appendCacheRow(rows, cluster.name, ns.name, window, relPath=window.name, sizes=sizes)
                 # Night-mode caches nest one level deeper under
                 # `pods=<slug>/`. List them alongside the top-level
                 # window so the user can manage them independently.
-                for inner in sorted(p for p in window.iterdir() if p.is_dir()):
+                for inner in sorted(_subdirs(window)):
                     if inner.name.startswith("pods="):
                         _appendCacheRow(
                             rows,
@@ -1709,6 +1706,7 @@ def _startExposureRebuild(ctx: ServerContext, expId: int, instrument: str | None
     if found is None:
         return None
     cacheDir, site, record, meta, tZero = found
+    markCacheViewed(cacheDir)  # in use from here; the job claims it only once created
     job = ctx.jobs.createJob(
         _rebuildSpec(meta, site),
         expId,
@@ -1732,6 +1730,7 @@ def _startNightRebuild(ctx: ServerContext, dayObs: int, view: str = DEFAULT_NIGH
         meta = loadCacheMeta(cacheDir)
     except (OSError, json.JSONDecodeError, FileNotFoundError):
         return None
+    markCacheViewed(cacheDir)  # in use from here; the job claims it only once created
     job = ctx.jobs.createNightJob(_rebuildSpec(meta, site), dayObs, siteName=site.name, nightView=view)
     job.rebuildFrom = cacheDir
     return ctx.jobs.startJob(job, onComplete=_onFetchComplete(ctx))
@@ -1795,6 +1794,7 @@ def _startRangeRebuild(
     stopIso = exposureTimes.obsEnd(anchors.get(stopId))
     if startIso is None or stopIso is None:
         return None
+    markCacheViewed(cacheDir)  # in use from here; the job claims it only once created
     job = ctx.jobs.createRangeJob(
         _rebuildSpec(meta, site),
         startId,
@@ -1998,13 +1998,20 @@ def sweepCache(ctx: ServerContext, exempt: Iterable[Path] = ()) -> int:
     would keep serving its summary while every pod drilldown came back
     silently empty. Returns the cache's total size afterwards.
     """
-    keep = list(exempt)
-    for job in ctx.jobs.listJobs():
-        if not job.isTerminal():
-            keep += [p for p in (job.cacheDir, job.rebuildFrom) if p is not None]
-    if ctx.live is not None:
-        keep += ctx.live.pinnedDirs()
-    evicted, cacheBytes = evictToFit(MAX_CACHE_BYTES, exempt=keep, minFreeBytes=MIN_FREE_BYTES)
+    extra = list(exempt)
+
+    def inUse() -> list[Path]:
+        keep = list(extra)
+        for job in ctx.jobs.listJobs():
+            if not job.isTerminal():
+                keep += [p for p in (job.cacheDir, job.rebuildFrom) if p is not None]
+        if ctx.live is not None:
+            keep += ctx.live.pinnedDirs()
+        return keep
+
+    # A callable, so the pass asks again before each removal: a job can
+    # take a window up while the pass is still walking the cache.
+    evicted, cacheBytes = evictToFit(MAX_CACHE_BYTES, exempt=inUse, minFreeBytes=MIN_FREE_BYTES)
     if evicted:
         with ctx.jobs.stateLock:
             for gone in evicted:

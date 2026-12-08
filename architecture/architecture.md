@@ -1569,15 +1569,27 @@ The **cache janitor** (`janitor.CacheJanitor`, started by `serve()`) is
 a daemon thread for the life of the process. It wakes every
 `CACHE_CHECK_S` and, when a sweep is due, calls `server.sweepCache`,
 which is also what the post-fetch callback calls. So eviction can land
-at any moment, not only after a job, and it stays safe against the
-other threads three ways. Passes are serialised by a lock in
-`fetch.evictToFit`. Windows a non-terminal job is using are exempt,
-and so are the nights the poller pins. A window whose write lock (or a
-nested cache's) is held is passed over, so nothing is deleted from
-under a writer. The janitor takes `stateLock` only to unload loaded
-views over windows it removed. The janitor itself is cheap: one
-`statvfs` per check, and the full cache walk at most every
-`CACHE_WALK_S` unless free space is short.
+at any moment, not only after a job, and has to stay safe against the
+other threads:
+
+- Passes are serialised by a lock in `fetch.evictToFit`.
+- Windows a non-terminal job is using are exempt, and so are the
+  nights the poller pins. The exemptions are asked again for each
+  window just before it goes, and a window viewed since the walk
+  ordered it is kept. `fetchAll` and the rebuild starters stamp a
+  window as viewed before any job claims it, which covers the gap.
+- A window whose write lock (or a nested cache's) is held is passed
+  over, so nothing is deleted from under a writer. The poller holds an
+  orphan night's lock while it finalises it, for that reason.
+- Readers that take no lock tolerate a window going: every cache walk
+  skips one deleted mid-walk, a slice whose source night is deleted
+  under it fails and falls back to a fetch rather than writing a short
+  slice as complete, and a job whose window goes while it parses fails
+  rather than publishing.
+
+The janitor takes `stateLock` only to unload loaded views over windows
+it removed. It is cheap itself: one `statvfs` per check, and the full
+cache walk at most every `CACHE_WALK_S` unless free space is short.
 
 When live mode is on, one more daemon thread runs for the life of the
 process: the `LiveNightManager` poller. It deliberately stays outside
